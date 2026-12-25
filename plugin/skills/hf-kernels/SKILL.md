@@ -32,4 +32,4 @@ For other kernels, replace the repository ID and version only with values verifi
 
 ## Keep integrations current
 
-Kernel source and published variants remain maintained by Hugging Face in the Kernel Hub. Re-check the upstream metadata and current Hub documentation when choosing a kernel rather than cloning or vendoring the full source repository. The `hf-kernels` skill is distributed from `plugin/skills/hf-kernels/SKILL.md`; run `npm run sync:hf-kernels` to update its generated Cursor, Grok Bot, and Cowork copies, or `npm run build` to sync it as part of the normal build.
+Kernel source and published variants remain maintained by Hugging Face in the Kernel Hub. Re-check the upstream metadata and current Hub documentation when choosing a kernel rather than cloning or vendoring the full source repository. The `hf-kernels` skill is distributed from `plugin/skills/hf-kernels/SKILL.md`; run `npm run sync:hf-kernels` to update its generated Cursor, Grok Bot, and Cowork copies, or `npm run build` to sync it as part of the normal build. On Windows, run `pwsh -NoProfile -File scripts/Sync-HfKernelsSkill.ps1`.
