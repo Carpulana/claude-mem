@@ -101,7 +101,8 @@
   },
   "scripts": {
     "dev": "npm run build-and-sync",
-    "build": "node scripts/sync-plugin-manifests.js && node scripts/build-hooks.js && node scripts/build-cloud-work-view.mjs && node scripts/gen-plugin-lockfile.cjs",
+    "build": "npm run sync:hf-kernels && node scripts/sync-plugin-manifests.js && node scripts/build-hooks.js && node scripts/build-cloud-work-view.mjs && node scripts/gen-plugin-lockfile.cjs",
+    "sync:hf-kernels": "node scripts/sync-hf-kernels-skill.cjs --sync",
     "build-and-sync": "npm run build && npm run sync-marketplace && node scripts/restart-marketplace-worker.cjs",
     "sync-marketplace": "node scripts/sync-marketplace.cjs",
     "sync-marketplace:force": "node scripts/sync-marketplace.cjs --force",

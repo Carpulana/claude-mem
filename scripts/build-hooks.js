@@ -1476,6 +1476,7 @@ async function buildHooks() {
       'plugin/skills/top-of-mind/SKILL.md',
       'plugin/skills/how-it-works/SKILL.md',
       'plugin/skills/how-it-works/onboarding-explainer.md',
+      'plugin/skills/hf-kernels/SKILL.md',
       'plugin/hooks/hooks.json',
       HOOKS_MODULE.outfile,
       'plugin/hooks/codex-hooks.json',
