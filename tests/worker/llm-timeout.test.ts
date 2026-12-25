@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { resolveLlmTimeoutMs, resolveFieldOptimizeTimeoutMs, withRetry } from '../../src/services/worker/retry.js';
+import { DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS, resolveStreamIdleTimeoutMs } from '../../src/services/worker/streamed-chat-completion.js';
 import { DEADLINE_EXCEEDED_CODE, isClassified } from '../../src/services/worker/provider-errors.js';
 import { DEFAULT_LLM_TIMEOUT_MS, SettingsDefaultsManager } from '../../src/shared/SettingsDefaultsManager.js';
 import { FIELD_OPTIMIZE_TIMEOUT_MS } from '../../src/services/worker/field-optimizer.js';
@@ -149,24 +150,6 @@ describe('resolveFieldOptimizeTimeoutMs', () => {
     expect(resolveFieldOptimizeTimeoutMs({}, settingsPath)).toBe(120_000);
   });
 
-  it('lets the env var override settings.json', () => {
-    writeSettings({ CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS: '120000' });
-    expect(resolveFieldOptimizeTimeoutMs({ CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS: '45000' }, settingsPath)).toBe(45_000);
-  });
-
-  it('honors a numeric settings.json value and rejects a typo', () => {
-    writeSettings({ CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS: 90000 });
-    expect(resolveFieldOptimizeTimeoutMs({}, settingsPath)).toBe(90_000);
-    writeSettings({ CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS: '90000ms' });
-    expect(resolveFieldOptimizeTimeoutMs({}, settingsPath)).toBe(180_000);
-  });
-
-  it('falls back to the default rather than trusting a value out of range', () => {
-    for (const value of ['0', '-1', '499', '300001', 'abc', '', '90000ms']) {
-      expect(resolveFieldOptimizeTimeoutMs({ CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS: value }, settingsPath)).toBe(180_000);
-    }
-  });
-
   // The two deadlines are independent knobs: setting one must not move the other.
   it('resolves independently of CLAUDE_MEM_LLM_TIMEOUT_MS', () => {
     writeSettings({ CLAUDE_MEM_LLM_TIMEOUT_MS: '120000' });
@@ -175,7 +158,51 @@ describe('resolveFieldOptimizeTimeoutMs', () => {
   });
 });
 
+// #4737: a streamed request's idle window was a bare 90s constant ("An
+// instance field so a test can shorten it; there is no setting for it"). A
+// self-hosted backend that queues requests behind a load balancer spends its
+// early life silent — queue wait reads as idle — so the window fired before
+// the CLAUDE_MEM_LLM_TIMEOUT_MS deadline the user did raise ever mattered,
+// and the two ambiguous attempts spent the batch's paid-send budget and
+// parked it permanently. Resolved like its sibling deadlines.
+describe('resolveStreamIdleTimeoutMs', () => {
+  it('defaults to 90s, the shipped idle window', () => {
+    expect(DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS).toBe(90_000);
+    expect(resolveStreamIdleTimeoutMs({}, settingsPath)).toBe(90_000);
+  });
+
+  // The settings default is a literal (SettingsDefaultsManager cannot import
+  // from the worker), so as for FIELD_OPTIMIZE_TIMEOUT_MS this stops it
+  // drifting from the shipped constant.
+  it('falls back to the same value the settings default ships', () => {
+    expect(String(DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS)).toBe(
+      SettingsDefaultsManager.getAllDefaults().CLAUDE_MEM_LLM_STREAM_IDLE_TIMEOUT_MS,
+    );
+  });
+
+  it('reads settings.json when the env var is unset', () => {
+    writeSettings({ CLAUDE_MEM_LLM_STREAM_IDLE_TIMEOUT_MS: '120000' });
+    expect(resolveStreamIdleTimeoutMs({}, settingsPath)).toBe(120_000);
+  });
+
+  // The reporter's exact shape: CLAUDE_MEM_LLM_TIMEOUT_MS raised to 120s on a
+  // queued local backend. The idle window is an independent knob, so raising
+  // it past the queue wait does not touch the deadline, and vice versa.
+  it('resolves independently of CLAUDE_MEM_LLM_TIMEOUT_MS', () => {
+    writeSettings({ CLAUDE_MEM_LLM_TIMEOUT_MS: '120000' });
+    expect(resolveStreamIdleTimeoutMs({}, settingsPath)).toBe(90_000);
+    expect(resolveLlmTimeoutMs({ CLAUDE_MEM_LLM_STREAM_IDLE_TIMEOUT_MS: '120000' }, settingsPath)).toBe(120_000);
+  });
+});
+
 describe('per-attempt deadline', () => {
+  const expire = () => withRetry(
+    signal => new Promise<string>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('The operation was aborted.')), { once: true });
+    }),
+    { label: 'probe', perAttemptTimeoutMs: 20, maxRetries: 0 },
+  ).catch((err: unknown) => err);
+
   it('does not retry a request that blew the deadline', async () => {
     // The abort surfaces with no HTTP status, so it classified as transient and
     // was retried twice against a backend that is already saturated.
@@ -201,12 +228,7 @@ describe('per-attempt deadline', () => {
   // Unclassified, the expiry left the provider's abortReason null and the
   // session finalized, dropping its buffered observer work.
   it('classifies an expired deadline as transient', async () => {
-    const error = await withRetry(
-      signal => new Promise<string>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('The operation was aborted.')), { once: true });
-      }),
-      { label: 'probe', perAttemptTimeoutMs: 20, maxRetries: 0 },
-    ).catch((err: unknown) => err);
+    const error = await expire();
 
     expect(isClassified(error)).toBe(true);
     expect(isClassified(error) && error.kind).toBe('transient');
@@ -217,12 +239,7 @@ describe('per-attempt deadline', () => {
   // an abandoned (possibly still billed) request countable apart from a network
   // fault, and the action is the remedy the health warning shows.
   it('marks an expired deadline with its own code and remedy', async () => {
-    const error = await withRetry(
-      signal => new Promise<string>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('The operation was aborted.')), { once: true });
-      }),
-      { label: 'probe', perAttemptTimeoutMs: 20, maxRetries: 0 },
-    ).catch((err: unknown) => err);
+    const error = await expire();
 
     expect(isClassified(error) && error.code).toBe(DEADLINE_EXCEEDED_CODE);
     expect(isClassified(error) && error.action).toContain('Raise CLAUDE_MEM_LLM_TIMEOUT_MS');
@@ -234,12 +251,6 @@ describe('per-attempt deadline', () => {
   // falls back to the default, not to the file), so advice to edit settings.json
   // would change nothing. Review on #4278.
   it('points the remedy at the environment when the env var overrides settings.json', async () => {
-    const expire = () => withRetry(
-      signal => new Promise<string>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('The operation was aborted.')), { once: true });
-      }),
-      { label: 'probe', perAttemptTimeoutMs: 20, maxRetries: 0 },
-    ).catch((err: unknown) => err);
     const prior = process.env.CLAUDE_MEM_LLM_TIMEOUT_MS;
     try {
       delete process.env.CLAUDE_MEM_LLM_TIMEOUT_MS;

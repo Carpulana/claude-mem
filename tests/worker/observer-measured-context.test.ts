@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import codeMode from '../../plugin/modes/code.json';
 import type { ActiveSession, ConversationMessage } from '../../src/services/worker-types.js';
 import type { ProviderQueryResult } from '../../src/services/worker/OpenAICompatibleProvider.js';
 
@@ -31,7 +32,7 @@ const { logger } = await import('../../src/utils/logger.js');
 
 const mockMode = {
   name: 'code',
-  prompts: { init: 'init prompt', observation: 'obs prompt', summary: 'summary prompt' },
+  prompts: codeMode.prompts,
   observation_types: [{ id: 'discovery' }],
   observation_concepts: [],
 };
@@ -161,8 +162,9 @@ describe('generation usage counts the measured context', () => {
 
   it('recycles on a measured context past the budget even when the proxy is small', () => {
     expect(shouldRecycleConversation(small, OBSERVER_CONVERSATION_MAX_CHARS)).toBe(false);
-    expect(shouldRecycleConversation(small, OBSERVER_CONVERSATION_MAX_CHARS, 100_000)).toBe(true);
-    expect(shouldRecycleConversation(small, OBSERVER_CONVERSATION_MAX_CHARS, 99_999)).toBe(false);
+    // 25,000 tokens * 4 chars/token is exactly the 100,000-char budget.
+    expect(shouldRecycleConversation(small, OBSERVER_CONVERSATION_MAX_CHARS, 25_000)).toBe(true);
+    expect(shouldRecycleConversation(small, OBSERVER_CONVERSATION_MAX_CHARS, 24_999)).toBe(false);
   });
 
   it('sums fresh input, cache writes and cache reads as the context read', () => {

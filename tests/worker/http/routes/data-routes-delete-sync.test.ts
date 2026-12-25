@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Request, Response } from 'express';
 import { SessionStore } from '../../../../src/services/sqlite/SessionStore.js';
+import { writeDocumentVectors } from '../../../../src/services/sqlite/search-vectors.js';
 import { CloudSync } from '../../../../src/services/sync/CloudSync.js';
 import { DataRoutes } from '../../../../src/services/worker/http/routes/DataRoutes.js';
 
@@ -15,7 +16,6 @@ describe('DataRoutes synchronized delete APIs', () => {
   let sync: CloudSync;
   let handlers: Map<string, (req: Request, res: Response) => void>;
   let broadcasts: Array<Record<string, unknown>>;
-
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'cmem-delete-routes-'));
     db = new Database(':memory:');
@@ -56,11 +56,14 @@ describe('DataRoutes synchronized delete APIs', () => {
               '2026-07-20T00:00:00.000Z', 1752969600000)
     `).run();
 
+    for (const kind of ['observation', 'summary', 'prompt'] as const) {
+      writeDocumentVectors(db, kind, 1, 'test-model', 'hash', [new Float32Array([1])]);
+    }
     broadcasts = [];
     const routes = new DataRoutes(
       {} as any,
       { getSessionStore: () => store, getCloudSync: () => sync } as any,
-      {} as any,
+      { getSession: () => undefined } as any,
       { broadcast: (event: Record<string, unknown>) => { broadcasts.push(event); } } as any,
       {} as any,
       Date.now(),
@@ -138,4 +141,57 @@ describe('DataRoutes synchronized delete APIs', () => {
     expect(call('/api/summary/:id', '999')).toBe(404);
     expect(broadcasts).toEqual([]);
   });
+
+  it('deletes only the vector for the record kind and ID removed by the route', () => {
+    // All three record kinds share ID 1.
+    const cases = [
+      ['/api/observation/:id', 'observation'],
+      ['/api/summary/:id', 'summary'],
+      ['/api/prompt/:id', 'prompt'],
+    ] as const;
+
+    const remaining = new Set(cases.map(([, kind]) => kind));
+    for (const [path, kind] of cases) {
+      let status = 200;
+      let responseBody: any;
+      const response = {
+        status(code: number) { status = code; return this; },
+        json(value: unknown) { responseBody = value; return this; },
+      } as unknown as Response;
+      handlers.get(path)!({ params: { id: '1' }, path } as unknown as Request, response);
+
+      expect(status).toBe(200);
+      expect(responseBody).toMatchObject({ success: true, id: '1' });
+      remaining.delete(kind);
+      expect(db.query<{ doc_kind: string }, []>('SELECT doc_kind FROM search_vectors').all().map(row => row.doc_kind).sort())
+        .toEqual([...remaining].sort());
+    }
+  });
+
+
+
+  function deleteSession(): { status: number; body: any } {
+    let status = 200;
+    let body: any;
+    const response = {
+      status(code: number) { status = code; return this; },
+      json(value: unknown) { body = value; return this; },
+    } as unknown as Response;
+    handlers.get('/api/sessions/:platformSource/:contentSessionId')!(
+      { params: { platformSource: 'claude', contentSessionId: 'content-delete' } } as unknown as Request,
+      response,
+    );
+    return { status, body };
+  }
+
+  it('deletes every child row’s vectors when a session is deleted', () => {
+    const { status, body } = deleteSession();
+
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ success: true, deletedCounts: { observations: 1, summaries: 1, prompts: 1 } });
+
+    expect(db.query('SELECT COUNT(*) AS n FROM search_vectors').get()).toEqual({ n: 0 });
+  });
+
+
 });

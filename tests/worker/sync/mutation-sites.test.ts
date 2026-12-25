@@ -13,7 +13,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
@@ -42,6 +42,13 @@ function gitOutput(cwd: string, ...args: string[]): string {
   });
   if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
   return r.stdout.trim();
+}
+
+// Adopted summaries are Chroma targets, so with Chroma enabled adoption starts a
+// real chroma-mcp subprocess (uvx) that can outlast the test timeout under load.
+// Vector search is not under test here; the SQL remap and outbox op are.
+function disableChromaFor(dataDir: string): void {
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_SEARCH_BY_MEANING: 'false' }));
 }
 
 interface OutboxRow {
@@ -367,6 +374,7 @@ describe('mutation sites', () => {
 
     const dataDir = join(tempDir, 'data');
     mkdirSync(dataDir);
+    disableChromaFor(dataDir);
     const dbPath = join(dataDir, 'claude-mem.db');
     const store = new SessionStore(dbPath);
     store.db.prepare(`
@@ -402,7 +410,7 @@ describe('mutation sites', () => {
     } finally {
       db.close();
     }
-  });
+  }, 30000);
 
     it('adopts branched and detached worktrees proven by a remote commit while preserving negative space', async () => {
     const bareOrigin = join(tempDir, 'origin.git');
@@ -444,6 +452,7 @@ describe('mutation sites', () => {
     try {
       const dataDir = join(tempDir, 'data');
       mkdirSync(dataDir);
+      disableChromaFor(dataDir);
       const dbPath = join(dataDir, 'claude-mem.db');
       const store = new SessionStore(dbPath);
       for (const [memorySessionId, project] of [
@@ -499,7 +508,7 @@ describe('mutation sites', () => {
     }
   }, 30000);
 
-  it('keeps failed merge-base probes unproven', () => {
+  it('keeps failed merge-base probes unproven', async () => {
     const repo = join(tempDir, 'provenance-repo');
     const unrelated = join(tempDir, 'unrelated-repo');
     mkdirSync(repo);
@@ -515,15 +524,35 @@ describe('mutation sites', () => {
 
     const head = gitOutput(repo, 'rev-parse', 'HEAD');
     const unrelatedHead = gitOutput(unrelated, 'rev-parse', 'HEAD');
-    expect(hasProvenAncestry(repo, head, new Set([unrelatedHead]))).toBe(false);
-    expect(hasProvenAncestry(repo, 'not-a-commit', new Set([head]))).toBe(false);
+    expect(await hasProvenAncestry(repo, head, new Set([unrelatedHead]))).toBe(false);
+    expect(await hasProvenAncestry(repo, 'not-a-commit', new Set([head]))).toBe(false);
   });
 
   // ---------------------------------------------------------------------------
   // (d) one-time cwd remap — the REAL site, own connection, real git repo
   // classified from pending_messages.cwd.
   // ---------------------------------------------------------------------------
-  it('runOneTimeCwdRemap emits remap_project through its own connection', () => {
+  it('leaves the remap retryable if the snapshot fails its integrity check', async () => {
+    const dbPath = join(tempDir, 'claude-mem.db');
+    const store = new SessionStore(dbPath);
+    try {
+      // Seed a CHECK violation so the snapshot job refuses to publish its copy.
+      store.db.exec(`
+        CREATE TABLE remap_test (value INTEGER CHECK (value > 0));
+        PRAGMA ignore_check_constraints = ON;
+        INSERT INTO remap_test VALUES (0);
+      `);
+    } finally {
+      store.close();
+    }
+    await runOneTimeCwdRemap(tempDir);
+    expect(existsSync(join(tempDir, '.cwd-remap-applied-v1'))).toBe(false);
+    expect(readdirSync(tempDir).filter(name =>
+      name.startsWith('claude-mem.db.bak-cwd-remap-') || name.startsWith('.cwd-remap-')
+    )).toEqual([]);
+  });
+
+  it('backs up committed WAL rows before emitting remap_project through its own connection', async () => {
     const repo = join(tempDir, 'realproj');
     mkdirSync(repo);
     git(repo, 'init', '-b', 'main');
@@ -535,6 +564,8 @@ describe('mutation sites', () => {
     mkdirSync(dataDir);
     const dbPath = join(dataDir, 'claude-mem.db');
     const store = new SessionStore(dbPath);
+    store.db.exec('PRAGMA wal_autocheckpoint = 0');
+    store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     store.db.prepare(`
       INSERT INTO sdk_sessions (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
       VALUES ('sess-1', 'mem-1', 'stale-name', ?, 1751234567000, 'active')
@@ -547,10 +578,18 @@ describe('mutation sites', () => {
       INSERT INTO observations (memory_session_id, project, type, title, created_at, created_at_epoch, sync_rev, synced_at)
       VALUES ('mem-1', 'stale-name', 'discovery', 't', ?, 1751234567890, 1, 100)
     `).run(ISO);
-    store.db.close();
-
-    runOneTimeCwdRemap(dataDir);
+    // Keep the writer open so the committed fixture rows are still in the WAL.
+    try {
+      await runOneTimeCwdRemap(dataDir);
+    } finally {
+      store.close();
+    }
     expect(existsSync(join(dataDir, '.cwd-remap-applied-v1'))).toBe(true);
+    const backups = readdirSync(dataDir).filter(name => name.startsWith('claude-mem.db.bak-cwd-remap-'));
+    expect(backups).toHaveLength(1);
+    using backup = new Database(join(dataDir, backups[0]), { readwrite: true, create: false });
+    expect(backup.query('SELECT project, title FROM observations WHERE id = 1').get())
+      .toEqual({ project: 'stale-name', title: 't' });
 
     const db = openConfiguredSqliteDatabase(dbPath);
     try {

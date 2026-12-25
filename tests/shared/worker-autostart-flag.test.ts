@@ -77,7 +77,7 @@ mock.module('../../src/shared/kill-process-tree.js', () => ({
 }));
 mock.module('../../src/shared/port-reclaim.js', () => ({
   ...realPortReclaimSnapshot,
-  reclaimGhostListeningPort: () => Promise.resolve({ reclaimed: false, reason: 'not-supported', killedPids: [] }),
+  reclaimUnresponsiveWorkerPort: () => Promise.resolve({ reclaimed: false, reason: 'no-owned-worker', killedPids: [] }),
 }));
 mock.module('../../src/shared/worker-spawn-gate.js', () => ({
   ...realSpawnGateSnapshot,
@@ -126,6 +126,19 @@ describe('isWorkerAutostartDisabled', () => {
     expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_AUTOSTART: 'true' })).toBe(false);
     expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_AUTOSTART: '' })).toBe(false);
     expect(isWorkerAutostartDisabled({})).toBe(false);
+  });
+});
+
+describe('isWorkerAutostartDisabled with CLAUDE_MEM_WORKER_URL', () => {
+  it('treats any non-empty URL as externally managed, even an invalid one', () => {
+    expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_URL: 'https://worker.example' })).toBe(true);
+    expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_URL: 'not a url' })).toBe(true);
+    expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_AUTOSTART: 'true', CLAUDE_MEM_WORKER_URL: 'https://worker.example' })).toBe(true);
+  });
+
+  it('keeps the default for an empty URL', () => {
+    expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_URL: '' })).toBe(false);
+    expect(isWorkerAutostartDisabled({ CLAUDE_MEM_WORKER_URL: '   ' })).toBe(false);
   });
 });
 

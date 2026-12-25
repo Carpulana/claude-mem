@@ -3,12 +3,13 @@
 // console.* / process.exit. logger.* calls are DIAGNOSTIC; thrown errors are
 // caught by hookCommand, logged, and answered with a no-op (never exit 2).
 import type { EventHandler, NormalizedHookInput, HookResult } from '../types.js';
+import { antigravityStopTurn } from '../adapters/antigravity-cli.js';
 import { spoolHookEvent } from '../spool-hook-event.js';
 import { logger } from '../../utils/logger.js';
-import { extractLastAssistantTurn, extractLastAssistantModel } from '../../shared/transcript-parser.js';
+import { extractCodexAssistantTurn, extractLastAssistantTurn, extractLastAssistantModel } from '../../shared/transcript-parser.js';
 import { detectObservedBilling } from '../../shared/observed-billing.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
-import { HOOK_EXIT_CODES } from '../../shared/hook-constants.js';
+import { HOOK_EXIT_CODES, isSummarizeDisabledByEnv } from '../../shared/hook-constants.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { shouldTrackProject } from '../../shared/should-track-project.js';
 import { clearInjected } from '../../shared/kimi-context-gate.js';
@@ -16,11 +17,50 @@ import { resolveRuntimeContext, logServerFallback } from '../../services/hooks/r
 import type { ServerRuntimeContext } from '../../services/hooks/runtime-selector.js';
 import { isServerClientError } from '../../services/hooks/server-client.js';
 import { extractAdvisorCalls } from '../../shared/advisor-transcript.js';
+import { isPrivatePrompt } from '../../shared/deliverables-transcript.js';
 import { loadFromFileOnce } from '../../shared/hook-settings.js';
+import { observerConfigDirForHook } from '../../shared/observer-account.js';
+import { isObserverCaptureEnabled } from '../../shared/observer-capture.js';
+import { captureDeliverables } from '../deliverables-capture.js';
+import { gitHeadFields } from '../../utils/git-head.js';
+import { isTranscriptArchiveEnabled, transcriptTurnSchema } from '../../shared/archived-turn.js';
+import { readTurnTranscript } from '../../shared/turn-transcript.js';
+import type { SpooledSummarizePayload } from '../../shared/hook-spool.js';
+import { usesRemoteHookSpool } from '../../shared/hook-spool-remote.js';
+import { getWorkerBaseUrl, getWorkerHost } from '../../shared/worker-utils.js';
+import { isLoopbackHostname } from '../../shared/worker-url.js';
+import { WORKER_JSON_BODY_LIMIT_BYTES } from '../../shared/worker-http-limits.js';
 
 // The ingest route accepts at most this many calls per request; one spool
 // entry carries at most the same.
 const ADVISOR_CALLS_PER_REQUEST = 50;
+
+/** The optional archive rides only the existing local live handoff. Check
+ * the actual destination too, even if a remote host forces filesystem mode.
+ * Neither a malformed host file nor a large turn may cost the summary. */
+function attachLocalTurn(input: NormalizedHookInput, payload: SpooledSummarizePayload): void {
+  const { transcriptPath } = input;
+  const { contentSessionId, platformSource, lastAssistantMessage } = payload;
+  const settings = loadFromFileOnce();
+  if (!transcriptPath || (platformSource !== 'claude' && platformSource !== 'codex')
+    || !isTranscriptArchiveEnabled(settings)) return;
+  try {
+    if (settings.CLAUDE_MEM_WORKER_URL?.trim()
+      || usesRemoteHookSpool(getWorkerHost(), settings.CLAUDE_MEM_HOOK_SPOOL_TRANSPORT, settings.CLAUDE_MEM_WORKER_URL, settings.CLAUDE_MEM_WORKER_INGEST_TOKEN)
+      || !isLoopbackHostname(new URL(getWorkerBaseUrl()).hostname)) return;
+    const transcriptTurn = readTurnTranscript(transcriptPath, {
+      sessionId: contentSessionId, platformSource, turnId: input.turnId, lastAssistantMessage, settings,
+    });
+    // Reserve space for the live handoff timestamp and snake_case field names.
+    if (transcriptTurn && transcriptTurnSchema.safeParse(transcriptTurn).success
+      && Buffer.byteLength(JSON.stringify({ ...payload, transcriptTurn })) + 128 <= WORKER_JSON_BODY_LIMIT_BYTES) {
+      payload.transcriptTurn = transcriptTurn;
+    }
+  } catch {
+    // A JSON parser's error can include a fragment of the private source.
+    logger.warn('HOOK', 'Unable to read the current transcript turn. Continuing with summary.');
+  }
+}
 
 /**
  * Opt-in capture of the turn's `advisor` tool calls
@@ -42,7 +82,8 @@ function recordAdvisorCalls(
   if (loadFromFileOnce().CLAUDE_MEM_CAPTURE_ADVISOR_CALLS !== 'true') return;
   if (resolveRuntimeContext().runtime === 'server') return;
 
-  const calls = extractAdvisorCalls(transcriptPath, { currentTurnOnly: true });
+  const calls = extractAdvisorCalls(transcriptPath, { currentTurnOnly: true })
+    .filter(call => !isPrivatePrompt(call.lastUserMessage ?? ''));
   if (calls.length === 0) return;
 
   logger.debug('HOOK', 'Stop: spooling advisor calls', { count: calls.length });
@@ -106,6 +147,12 @@ export const summarizeHandler: EventHandler = {
       return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
     }
 
+    const platformSource = normalizePlatformSource(input.platform);
+    const antigravity = platformSource === 'antigravity-cli';
+    if (antigravity && input.terminationReason !== undefined && input.terminationReason !== 'NO_TOOL_CALL') {
+      return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
+    }
+
     // Only the Codex adapter maps stop_hook_active; claude-code.ts explains why
     // Claude Code's flag must never suppress a summary.
     if (input.stopHookActive === true) {
@@ -140,16 +187,42 @@ export const summarizeHandler: EventHandler = {
       clearInjected(sessionId);
     }
 
+    // #4734: CLAUDE_MEM_DISABLE_SUMMARY skips the summary (and advisor capture)
+    // for headless read-only runs. Checked here, after the Kimi PreCompact
+    // marker clear above, so a disabled summary never stops Kimi re-injecting
+    // fresh context after a compaction.
+    if (isSummarizeDisabledByEnv('summarize')) {
+      logger.debug('HOOK', 'Skipping summary: CLAUDE_MEM_DISABLE_SUMMARY=1', { sessionId });
+      return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
+    }
     // Advisor capture runs before summarize's own early returns (an empty
     // assistant message must not drop the turn's advisor calls) and is
     // failure-isolated from it.
     try {
-      recordAdvisorCalls(sessionId, transcriptPath, input.cwd, normalizePlatformSource(input.platform));
+      recordAdvisorCalls(sessionId, transcriptPath, input.cwd, platformSource);
     } catch (err) {
       logger.warn('HOOK', 'Advisor-call capture failed; continuing with summary', {
         sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+
+    // Deliverables capture copies what this turn made for a person into the
+    // project bucket (deliverables-capture.ts). It runs before summarize's own
+    // early returns, like advisor capture: a turn with an empty assistant
+    // message can still have written a deck. Failure-isolated from the summary.
+    try {
+      captureDeliverables(input);
+    } catch (err) {
+      logger.warn('HOOK', 'Deliverables capture failed; continuing with summary', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (!isObserverCaptureEnabled(loadFromFileOnce())) {
+      logger.debug('HOOK', 'Skipping summary model call: observer capture is disabled', { sessionId });
+      return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
     }
 
     let lastAssistantMessage = '';
@@ -163,9 +236,13 @@ export const summarizeHandler: EventHandler = {
     if (input.lastAssistantMessage?.trim()) {
       lastAssistantMessage = stripMemoryTags(input.lastAssistantMessage);
       // The model is telemetry only — a transcript that cannot be read must
-      // never cost the summary Claude Code already handed us.
+      // never cost the summary the host already handed us.
       try {
-        observedModel = transcriptPath ? extractLastAssistantModel(transcriptPath) : undefined;
+        if (transcriptPath) {
+          observedModel = input.platform === 'codex'
+            ? extractCodexAssistantTurn(transcriptPath, input.turnId).model
+            : extractLastAssistantModel(transcriptPath);
+        }
       } catch (err) {
         logger.warn('HOOK', `Stop hook: could not read observed model from transcript for session ${sessionId}: ${err instanceof Error ? err.message : err}`);
       }
@@ -177,7 +254,11 @@ export const summarizeHandler: EventHandler = {
 
       try {
         // One read of the transcript yields both the text and the model.
-        const turn = extractLastAssistantTurn(transcriptPath, true);
+        const turn = antigravity
+          ? antigravityStopTurn(transcriptPath, input.prompt, sessionId)
+          : input.platform === 'codex'
+            ? extractCodexAssistantTurn(transcriptPath, input.turnId)
+            : extractLastAssistantTurn(transcriptPath, true);
         lastAssistantMessage = stripMemoryTags(turn.text);
         observedModel = turn.model;
       } catch (err) {
@@ -198,7 +279,10 @@ export const summarizeHandler: EventHandler = {
       hasLastAssistantMessage: !!lastAssistantMessage
     });
 
-    const platformSource = normalizePlatformSource(input.platform);
+    // #6996: opt-in per-session observer account. undefined leaves the payload
+    // unchanged, so the default worker-wide billing path is byte-for-byte the
+    // same as before the feature.
+    const observerClaudeConfigDir = observerConfigDirForHook(loadFromFileOnce());
 
     // Observed-session billing posture for telemetry (NOT the observer
     // provider). `.claude.json` is Claude Code specific, so billing detection
@@ -228,13 +312,18 @@ export const summarizeHandler: EventHandler = {
       }
     }
 
-    spoolHookEvent('summarize', {
+    const summary: SpooledSummarizePayload = {
       contentSessionId: sessionId,
       platformSource,
       lastAssistantMessage,
       observedModel,
       observedBilling,
-    });
+      ...(observerClaudeConfigDir !== undefined ? { observerClaudeConfigDir } : {}),
+      // Branch-scoped memory: the summary belongs to the checkout the session ended on.
+      ...gitHeadFields(input.cwd),
+    };
+    if (runtime.runtime === 'worker') attachLocalTurn(input, summary);
+    spoolHookEvent('summarize', summary);
 
     logger.debug('HOOK', 'Summary request spooled, exiting hook');
     return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };

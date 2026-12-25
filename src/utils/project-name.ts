@@ -2,7 +2,9 @@ import path from 'path';
 import { existsSync, realpathSync, statSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { execFileSync } from 'child_process';
+import { isAbsoluteFilesystemPath } from '../shared/project-path.js';
 import { expandHome } from '../shared/expand-home.js';
+import { GIT_PROBE_TIMEOUT_MS } from '../shared/git-probe-timeout.js';
 import { CLAUDE_CONFIG_DIR, USER_SETTINGS_PATH } from '../shared/paths.js';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../shared/SettingsDefaultsManager.js';
 import { logger } from './logger.js';
@@ -21,14 +23,45 @@ const UNKNOWN_PROJECT_NAME = 'unknown-project';
  * authoritative cwd (worker, transcript, worktree) must not route through this.
  */
 export function resolveHookProjectPath(cwd: string | null | undefined): string | null {
-  const claudeProjectDir = process.env[CLAUDE_PROJECT_DIR_ENV]?.trim();
-  if (claudeProjectDir) {
+  const claudeProjectDir = process.env[CLAUDE_PROJECT_DIR_ENV];
+  if (claudeProjectDir?.trim()) {
     return claudeProjectDir;
   }
   if (!cwd || cwd.trim() === '') {
     return null;
   }
   return cwd;
+}
+
+// Git can block in getcwd before it even looks at a repository. These probes
+// also run on the worker's HTTP thread. Bound each child and avoid paying
+// the timeout again for every row of a batch from the same directory.
+// 30 s: one stuck directory holds the thread for at most 5 s in every 35, and
+// its real name is back within 30 s of git recovering.
+const GIT_TIMEOUT_FALLBACK_MS = 30_000;
+// Each entry costs a 5 s synchronous timeout, so at most 7 can be unexpired at
+// once. The cap only drops expired entries of directories never asked about
+// again, so a long-lived worker's map stays small.
+const MAX_GIT_TIMEOUT_ENTRIES = 128;
+const gitTimeouts = new Map<string, number>();
+function projectGit(dir: string, args: string[]): string | null {
+  const retryAt = gitTimeouts.get(dir);
+  if (retryAt !== undefined && retryAt > Date.now()) return null;
+  gitTimeouts.delete(dir);
+  try {
+    return execFileSync('git', args, {
+      cwd: dir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true, timeout: GIT_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL',
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+      if (gitTimeouts.size >= MAX_GIT_TIMEOUT_ENTRIES) gitTimeouts.delete(gitTimeouts.keys().next().value!);
+      gitTimeouts.set(dir, Date.now() + GIT_TIMEOUT_FALLBACK_MS);
+      logger.warn('PROJECT_NAME', 'Git project lookup timed out. Using the path fallback for 30 seconds.');
+      return null;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -38,14 +71,12 @@ export function resolveHookProjectPath(cwd: string | null | undefined): string |
  * unavailable). `--show-toplevel` resolves to the working-tree root even when
  * invoked from a worktree or a nested subdirectory.
  */
-function findGitRepoRoot(dir: string): string | null {
+function probeGitRepoRoot(dir: string): string | null {
   try {
-    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: dir,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    }).trim();
+    const root = projectGit(dir, ['rev-parse', '--show-toplevel'])?.replace(/\n$/, '');
+    // Git adds one LF. Whitespace before it belongs to the checkout path:
+    // trim() collapses distinct repositories and can point worktree detection
+    // at a different checkout (for example `topic ` versus `topic`).
     return root || null;
   } catch (error: unknown) {
     const err = error instanceof Error ? error : new Error(String(error));
@@ -53,6 +84,47 @@ function findGitRepoRoot(dir: string): string | null {
     logger.debug('PROJECT_NAME', 'git rev-parse failed, falling back to non-git root', { dir }, err);
     return null;
   }
+}
+
+/**
+ * The nearest `.git` (folder, or a worktree's or submodule's file) at or above
+ * `dir`, or null. Only file checks, so it is cheap enough to run on every
+ * lookup. It never names a root itself; it tells a cached answer from a stale one.
+ */
+function nearestGitEntry(dir: string): string | null {
+  let current = dir;
+  for (;;) {
+    const entry = path.join(current, '.git');
+    if (existsSync(entry)) return entry;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+// The same directories are asked for again and again: the worker resolves a
+// project on every event (#8121), and one work-view read resolves one per
+// stored session (#8119). Remember git's answer for as long as the nearest
+// `.git` stays the same, so a `git init`, a new worktree or a removed checkout
+// is seen at once, even in a worker that runs for days. A miss (not a repo, git
+// unavailable) can also end without a new `.git`, so it is re-asked after the
+// same 30 s the timeout fallback waits.
+// 512: well above the ~60 folders the reports counted, and an entry is only a
+// few short strings. Going over it costs a repeated git call, never a wrong answer.
+const MAX_GIT_ROOT_CACHE_ENTRIES = 512;
+const gitRoots = new Map<string, { root: string | null; gitEntry: string | null; expiresAtMs: number }>();
+
+function findGitRepoRoot(dir: string): string | null {
+  // Git resolves symlinks in its working directory, so key and walk the real path.
+  const key = realpathOrSelf(path.resolve(dir));
+  const gitEntry = nearestGitEntry(key);
+  const cached = gitRoots.get(key);
+  if (cached && cached.gitEntry === gitEntry && cached.expiresAtMs > Date.now()) return cached.root;
+  gitRoots.delete(key);
+  const root = probeGitRepoRoot(dir);
+  if (gitRoots.size >= MAX_GIT_ROOT_CACHE_ENTRIES) gitRoots.delete(gitRoots.keys().next().value!);
+  gitRoots.set(key, { root, gitEntry, expiresAtMs: root === null ? Date.now() + GIT_TIMEOUT_FALLBACK_MS : Number.POSITIVE_INFINITY });
+  return root;
 }
 
 /**
@@ -68,7 +140,7 @@ const PROJECT_ROOT_MARKERS = ['.claude-mem-project', '.claude-mem.json'] as cons
 /** Upper bound on the marker walk; real directory trees are far shallower. */
 const MAX_MARKER_WALK_DEPTH = 64;
 
-function realpathOrSelf(dir: string): string {
+export function realpathOrSelf(dir: string): string {
   try {
     return realpathSync(dir);
   } catch {
@@ -78,7 +150,7 @@ function realpathOrSelf(dir: string): string {
 
 function isWithin(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 /**
@@ -87,7 +159,7 @@ function isWithin(child: string, parent: string): boolean {
  * non-git directory below it into a single bucket. Claude's config directory
  * (plugins and marketplaces live there) is excluded entirely.
  */
-function markerWalkStops(): string[] {
+export function markerWalkStops(): string[] {
   return [homedir(), tmpdir(), CLAUDE_CONFIG_DIR].flatMap(dir => {
     const resolved = path.resolve(dir);
     return [resolved, realpathOrSelf(resolved)];
@@ -123,26 +195,56 @@ function findMarkerProjectRoot(dir: string): string | null {
   return null;
 }
 
+/** Exact checkout or explicit project marker. Unlike a display key, this is an on-disk scope. */
+export function localWorkspaceRoot(dir: string): string | null {
+  return findGitRepoRoot(dir) ?? findMarkerProjectRoot(dir);
+}
+
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[A-Za-z]:[\\/]/;
+const WINDOWS_UNC_PREFIX_PATTERN = /^\\\\/;
+const WINDOWS_DRIVE_ROOT_PATTERN = /^([A-Za-z]):/;
+
+function isWindowsPath(value: string): boolean {
+  return WINDOWS_DRIVE_PREFIX_PATTERN.test(value) || WINDOWS_UNC_PREFIX_PATTERN.test(value);
+}
+
+function windowsPathProjectName(value: string): string | null {
+  const basename = path.win32.basename(value);
+  if (basename) return basename;
+  const driveMatch = value.match(WINDOWS_DRIVE_ROOT_PATTERN);
+  return driveMatch ? `drive-${driveMatch[1].toUpperCase()}` : null;
+}
+
+/**
+ * #7674 — a POSIX worker used to name a Windows client's directory with POSIX
+ * rules, so `C:\Users\alice\Repo` was stored under that whole path. Keep the
+ * key those rows sit under readable, so naming it `Repo` now never hides them.
+ * Writes use the primary only. Null on Windows hosts, which always used win32
+ * rules, and when the old key equals the new one (forward-slash paths).
+ */
+function posixWorkerWindowsPathLegacyKey(nameSource: string, primary: string): string | null {
+  if (process.platform === 'win32' || !isWindowsPath(nameSource)) return null;
+  const legacyKey = path.posix.basename(nameSource);
+  return legacyKey && legacyKey !== primary ? legacyKey : null;
+}
+
 /** The project name for the directory that names it (git toplevel, marker root, or cwd). */
 function projectNameFromSource(cwd: string, nameSource: string): string {
-  const basename = path.basename(nameSource);
-
-  if (basename === '') {
-    const isWindows = process.platform === 'win32';
-    if (isWindows) {
-      const driveMatch = cwd.match(/^([A-Z]):\\/i);
-      if (driveMatch) {
-        const driveLetter = driveMatch[1].toUpperCase();
-        const projectName = `drive-${driveLetter}`;
+  if (isWindowsPath(nameSource)) {
+    const projectName = windowsPathProjectName(nameSource);
+    if (projectName) {
+      if (!path.win32.basename(nameSource)) {
         logger.info('PROJECT_NAME', 'Drive root detected', { cwd, projectName });
-        return projectName;
       }
+      return projectName;
     }
-    logger.warn('PROJECT_NAME', 'Root directory detected, using fallback', { cwd });
-    return UNKNOWN_PROJECT_NAME;
+  } else {
+    const basename = path.basename(nameSource);
+    if (basename) return basename;
   }
 
-  return basename;
+  logger.warn('PROJECT_NAME', 'Root directory detected, using fallback', { cwd });
+  return UNKNOWN_PROJECT_NAME;
 }
 
 const PROJECT_NAME_SOURCE_SETTING = 'CLAUDE_MEM_PROJECT_NAME_SOURCE';
@@ -179,7 +281,7 @@ function readIdentitySettings(): SettingsDefaults {
   return settings;
 }
 
-function useGitRemoteProjectNames(): boolean {
+export function useGitRemoteProjectNames(): boolean {
   const source = process.env[PROJECT_NAME_SOURCE_SETTING] ?? readIdentitySettings().CLAUDE_MEM_PROJECT_NAME_SOURCE;
   return String(source ?? 'path').trim().toLowerCase() === 'git-remote';
 }
@@ -190,7 +292,7 @@ let environmentsCache: { raw: unknown; environments: ProjectEnvironment[] } | nu
 /**
  * Named environments (CLAUDE_MEM_PROJECT_ENVIRONMENTS, env wins), read live
  * like the other identity settings and re-parsed only when the raw value
- * changes, so an invalid value warns once rather than on every resolution.
+ * changes, so invalid legacy values warn once rather than on every resolution.
  */
 export function loadProjectEnvironments(): ProjectEnvironment[] {
   const raw = process.env[PROJECT_ENVIRONMENTS_SETTING] ?? readIdentitySettings().CLAUDE_MEM_PROJECT_ENVIRONMENTS;
@@ -210,6 +312,12 @@ export function loadProjectEnvironments(): ProjectEnvironment[] {
  * a directory on this machine, not a repository identity. Exported for tests.
  */
 export function parseOriginUrlToSlug(url: string): string | null {
+  return remoteProjectKeys(url)?.primary ?? null;
+}
+
+type RemoteProjectKeys = { primary: string; legacy?: string | null };
+
+function remoteProjectKeys(url: string): RemoteProjectKeys | null {
   const trimmed = (url ?? '').trim();
   if (!trimmed) return null;
   const isLocal = /^file:/i.test(trimmed)
@@ -223,9 +331,21 @@ export function parseOriginUrlToSlug(url: string): string | null {
   // Trailing slashes first, then `.git`, so `repo.git/` loses both.
   const cleaned = trimmed.replace(/\/+$/, '').replace(/\.git$/i, '');
   const urlFormMatch = cleaned.match(/^[a-z][a-z0-9+.-]*:\/\/[^/]+\/(.+)$/i);
-  const scpFormMatch = urlFormMatch ? null : cleaned.match(/^(?:[^/@\s]+@)?[^:/\s]+:(?!\/\/)(.+)$/);
-  const pathPart = urlFormMatch?.[1] ?? scpFormMatch?.[1];
+  const scpFormMatch = urlFormMatch ? null : cleaned.match(/^(?:[^/@\s]+@)?(?:(\[[^\]/\s]+\])|[^:/\s[\]]+):(?!\/\/)(.+)$/);
+  const pathPart = urlFormMatch?.[1] ?? scpFormMatch?.[2];
   if (!pathPart) return null;
+  const primary = slugFromPath(pathPart);
+  if (!primary) return null;
+
+  // Older versions split scp remotes at the first colon inside the IPv6 host.
+  // Keep that key for reads only, using the same path rules as the primary.
+  const host = scpFormMatch?.[1];
+  if (!host?.includes(':')) return { primary };
+  const legacy = slugFromPath(host.slice(host.indexOf(':') + 1) + ':' + pathPart);
+  return { primary, legacy };
+}
+
+function slugFromPath(pathPart: string): string | null {
 
   // Azure DevOps puts `_git` between the project and the repository
   // (`dev.azure.com/<org>/<project>/_git/<repo>`); it is not part of the name.
@@ -235,15 +355,10 @@ export function parseOriginUrlToSlug(url: string): string | null {
   return null;
 }
 
-function deriveSlugFromRemote(repoRoot: string): string | null {
+function deriveRemoteProject(repoRoot: string): RemoteProjectKeys | null {
   try {
-    const url = execFileSync('git', ['remote', 'get-url', 'origin'], {
-      cwd: repoRoot,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    }).trim();
-    return parseOriginUrlToSlug(url);
+    const url = projectGit(repoRoot, ['remote', 'get-url', 'origin'])?.trim() ?? '';
+    return remoteProjectKeys(url);
   } catch (error: unknown) {
     const err = error instanceof Error ? error : new Error(String(error));
     logger.debug('PROJECT_NAME', 'No usable origin remote, keeping the path-based name', { repoRoot }, err);
@@ -255,15 +370,15 @@ function deriveSlugFromRemote(repoRoot: string): string | null {
  * One `git remote get-url` per repository per process: this runs on the hook
  * and ingest hot path, and a repository's origin rarely changes.
  */
-const remoteSlugByRepoRoot = new Map<string, string | null>();
+const remoteKeysByRepoRoot = new Map<string, RemoteProjectKeys | null>();
 
-/** The origin slug for `repoRoot` when git-remote naming is on and one can be derived, else null. */
-function gitRemoteProjectSlug(repoRoot: string): string | null {
+function gitRemoteProject(repoRoot: string): RemoteProjectKeys | null {
   if (!useGitRemoteProjectNames()) return null;
-  if (!remoteSlugByRepoRoot.has(repoRoot)) {
-    remoteSlugByRepoRoot.set(repoRoot, deriveSlugFromRemote(repoRoot));
+  if (!remoteKeysByRepoRoot.has(repoRoot)) {
+    const keys = deriveRemoteProject(repoRoot);
+    if (!gitTimeouts.has(repoRoot)) remoteKeysByRepoRoot.set(repoRoot, keys);
   }
-  return remoteSlugByRepoRoot.get(repoRoot) ?? null;
+  return remoteKeysByRepoRoot.get(repoRoot) ?? null;
 }
 
 export function getProjectName(
@@ -281,7 +396,7 @@ export function getProjectName(
   // identity, so it wins over every derived name.
   const environment = matchProjectEnvironment(expanded, loadProjectEnvironments());
   if (environment) {
-    return environment;
+    return environment.name;
   }
 
   // #2663 — inside a repo, the git root names the project so the name is stable
@@ -289,9 +404,9 @@ export function getProjectName(
   // #3194 — outside one, the nearest claude-mem marker root does; otherwise the
   // cwd basename.
   const repoRoot = findGitRepoRoot(expanded);
-  const slug = repoRoot ? gitRemoteProjectSlug(repoRoot) : null;
-  if (slug) {
-    return slug;
+  const remote = repoRoot ? gitRemoteProject(repoRoot) : null;
+  if (remote) {
+    return remote.primary;
   }
   const nameSource = repoRoot ?? findMarkerProjectRoot(expanded) ?? expanded;
   return projectNameFromSource(cwd, nameSource);
@@ -350,8 +465,8 @@ export function buildWorktreeProjectKey(parentProjectName: string, worktreeName:
  */
 function submoduleLeaf(info: WorktreeInfo, repoRoot: string): string | null {
   if (!info.isSubmodule || !info.parentRepoPath) return null;
-  const relative = path.relative(info.parentRepoPath, repoRoot);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  const relative = path.relative(info.superprojectWorktreePath ?? info.parentRepoPath, repoRoot);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
   return relative.split(path.sep).join('/');
 }
 
@@ -359,9 +474,20 @@ export function getProjectContext(
   cwd: string | null | undefined,
   platform: NodeJS.Platform = process.platform,
 ): ProjectContext {
+  return getProjectContextWithRoot(cwd, platform).context;
+}
+
+/** Reuse the resolved Git root when a caller also needs project-relative file paths. */
+export function getProjectContextWithRoot(
+  cwd: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): { context: ProjectContext; repoRoot: string | null } {
   if (!cwd || cwd.trim() === '') {
     const fallback = getProjectName(cwd, platform);
-    return { primary: fallback, parent: null, isWorktree: false, isSubmodule: false, allProjects: [fallback], keySource: 'path' };
+    return {
+      context: { primary: fallback, parent: null, isWorktree: false, isSubmodule: false, allProjects: [fallback], keySource: 'path' },
+      repoRoot: null,
+    };
   }
 
   const expandedCwd = expandHome(cwd, platform);
@@ -378,24 +504,71 @@ export function getProjectContext(
   // so switching modes never hides memory stored before the switch. Only when a
   // slug was actually derived: without one, path mode applies unchanged,
   // worktree compositing included.
-  const slug = repoRoot ? gitRemoteProjectSlug(repoRoot) : null;
-  const derivedContext = slug ? withPrimaryKey(pathContext, slug, 'git-remote') : pathContext;
+  const remote = repoRoot ? gitRemoteProject(repoRoot) : null;
+  const derivedContext = remote
+    ? withPrimaryKey(pathContext, remote.primary, 'git-remote',
+      remote.legacy ? [...pathContext.allProjects, remote.legacy] : undefined)
+    : pathContext;
 
   // #2737 — a configured environment wins over every derived name, and the
-  // derived keys stay readable so memory stored before the environment existed
-  // is not hidden (`project merge` folds it in permanently).
+  // derived keys stay readable by default. An explicit inherit list replaces
+  // them, letting a child project choose its own read boundary (#4782).
   const environment = matchProjectEnvironment(expandedCwd, loadProjectEnvironments());
-  return environment ? withPrimaryKey(derivedContext, environment, 'environment') : derivedContext;
+  return {
+    context: environment ? withPrimaryKey(derivedContext, environment.name, 'environment', environment.inherit) : derivedContext,
+    repoRoot,
+  };
 }
 
-/** Re-key a context to `primary`, keeping every key it already read as a read-only alias. */
-function withPrimaryKey(context: ProjectContext, primary: string, keySource: ProjectKeySource): ProjectContext {
+export { isAbsoluteFilesystemPath };
+
+/**
+ * Normalize an explicitly supplied project (save_memory `project` or
+ * `metadata.project`) into a project identity. An absolute filesystem path
+ * names a checkout, not a project, so it reduces to a project identity.
+ *
+ * On a Windows host the whole path goes through `getProjectContext`, just like
+ * a POSIX path, so named environments, `git-remote` slugs, worktree compound
+ * keys and `.claude-mem-project` markers still apply. Native git/path
+ * resolution cannot see a Windows path supplied from a non-Windows host; there
+ * the path is split lexically with `path.win32`, and a root has no basename, so
+ * it falls back to `drive-<LETTER>` or `unknown-project`. Non-absolute values
+ * are already identities — `org/repo` slugs and plain names — and are returned
+ * trimmed.
+ *
+ * The Windows-host branch cannot be regression-tested on a POSIX host: it is
+ * selected by `process.platform`, and simulating it there would fake the
+ * native git/filesystem resolution that distinguishes it from the fallback.
+ */
+export function normalizeExplicitProject(raw: string): string {
+  const trimmed = raw.trim();
+  if (!isAbsoluteFilesystemPath(trimmed)) {
+    return trimmed;
+  }
+
+  // Windows-host paths name real checkouts: use the same context pipeline as
+  // POSIX paths. The lexical fallback is only for Windows-shaped paths that a
+  // non-Windows host cannot resolve natively.
+  if (process.platform !== 'win32' && isWindowsPath(trimmed)) {
+    return windowsPathProjectName(trimmed) ?? UNKNOWN_PROJECT_NAME;
+  }
+
+  return getProjectContext(trimmed).primary;
+}
+
+/** Re-key a context, retaining its read keys unless an explicit scope replaces them. */
+function withPrimaryKey(
+  context: ProjectContext,
+  primary: string,
+  keySource: ProjectKeySource,
+  readKeys: string[] = context.allProjects,
+): ProjectContext {
   return {
     primary,
     parent: null,
     isWorktree: context.isWorktree,
     isSubmodule: context.isSubmodule,
-    allProjects: [...context.allProjects.filter(key => key !== primary), primary],
+    allProjects: [...new Set(readKeys.filter(key => key !== primary)), primary],
     keySource,
   };
 }
@@ -434,8 +607,14 @@ function getPathProjectContext(cwd: string, expandedCwd: string, repoRoot: strin
     let primary: string;
     let legacyKeys: string[];
     if (worktreeInfo.isSubmodule) {
-      primary = `${parent}/${submoduleLeaf(worktreeInfo, checkoutRoot) ?? cwdProjectName}`;
+      const leaf = submoduleLeaf(worktreeInfo, checkoutRoot);
+      primary = `${parent}/${leaf ?? cwdProjectName}`;
       legacyKeys = cwdProjectName !== parent ? [cwdProjectName] : [];
+      // The former raw '..' prefix check collapsed these nested paths to
+      // the basename. Keep that shared historical key readable.
+      if (leaf?.startsWith('..') && leaf !== cwdProjectName) {
+        legacyKeys.push(`${parent}/${cwdProjectName}`);
+      }
     } else {
       primary = buildWorktreeProjectKey(parent, cwdProjectName);
       legacyKeys = primary === parent ? [`${parent}/${cwdProjectName}`] : [];
@@ -461,5 +640,7 @@ function getPathProjectContext(cwd: string, expandedCwd: string, repoRoot: strin
     }
   }
 
-  return { primary: cwdProjectName, parent: null, isWorktree: false, isSubmodule: false, allProjects: [cwdProjectName], keySource: 'path' };
+  const windowsPathLegacyKey = posixWorkerWindowsPathLegacyKey(repoRoot ?? markerRoot ?? expandedCwd, cwdProjectName);
+  const allProjects = windowsPathLegacyKey ? [windowsPathLegacyKey, cwdProjectName] : [cwdProjectName];
+  return { primary: cwdProjectName, parent: null, isWorktree: false, isSubmodule: false, allProjects, keySource: 'path' };
 }

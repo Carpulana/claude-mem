@@ -5,8 +5,9 @@ background observation generation. It is built into `plugin/scripts/worker-servi
 and managed by Bun.
 
 The port comes from `CLAUDE_MEM_WORKER_PORT`; if unset, the default is
-`37700 + (uid % 100)`. The host comes from `CLAUDE_MEM_WORKER_HOST` and defaults
-to `127.0.0.1`.
+`37700 + (uid % 100)` on POSIX and a stable hash of the data directory on
+Windows. Newly created `settings.json` files save the selected port. The host
+comes from `CLAUDE_MEM_WORKER_HOST` and defaults to `127.0.0.1`.
 
 ## Request Flow
 
@@ -14,7 +15,7 @@ to `127.0.0.1`.
 Hook or MCP client
   -> HTTP request to worker on configured host/port
     -> route handler in src/services/worker/http/routes/
-      -> service layer, SQLite, Chroma, or MCP search logic
+      -> service layer, SQLite or search logic
 ```
 
 ## Main Routes
@@ -28,7 +29,7 @@ Hook or MCP client
 - `/api/search`, `/api/timeline`, `/api/context/*` - search and context preview/injection
 - `/api/corpus/*` - knowledge-agent corpora
 - `/api/logs` - local worker logs
-- `/api/chroma/status` - Chroma integration status
+- `/api/search/status` - state and progress of local semantic search
 
 There are no worker HTTP endpoints for switching git branches. Non-stable
 release lines are run from source; see `docs/public/branches.mdx`.
@@ -45,7 +46,6 @@ Route handlers live in `src/services/worker/http/routes/`:
 - `CorpusRoutes.ts`
 - `MemoryRoutes.ts`
 - `LogsRoutes.ts`
-- `ChromaRoutes.ts`
 
 Keep new endpoints in the nearest existing route class unless the behavior is a
 new top-level API area.

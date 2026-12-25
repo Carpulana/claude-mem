@@ -1,7 +1,9 @@
+import { isCodexReasoningEffort } from '../../ui/provider-options.js';
+export { CODEX_REASONING_EFFORTS, isCodexReasoningEffort } from '../../ui/provider-options.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
-import { OpenAICompatibleProvider, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
+import { OpenAICompatibleProvider, type ObserverRequestLabel, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
 import {
   CODEX_ISOLATION_UNATTESTED_CODE,
   CODEX_MALFORMED_OUTPUT_CODE,
@@ -10,7 +12,7 @@ import {
   type CodexAppServerTurnResult,
 } from './CodexAppServerClient.js';
 import { CodexAppServerPool, boundedInteger } from './CodexAppServerPool.js';
-import { ClassifiedProviderError, CODEX_COOLDOWN_REFUSAL_CODE, isClassified } from './provider-errors.js';
+import { ClassifiedProviderError, CODEX_AUTH_FROM_EXIT_TEXT_CODE, CODEX_COOLDOWN_REFUSAL_CODE, CODEX_LOGIN_REQUIRED_CODE, isClassified } from './provider-errors.js';
 import type { PaidSendBudget } from './paid-send-budget.js';
 import { resolveLlmTimeoutMs, withRetry } from './retry.js';
 import {
@@ -29,7 +31,8 @@ import {
   recordCodexCliSetupRequired,
 } from '../../shared/dependency-health.js';
 import { OBS_PROMPT_FIELD_MAX_CHARS, type ObservationPromptParts } from '../../sdk/prompts.js';
-import { observationMetadata, queuedObservationPrompt, boundObservationPrompt, sameObservationContext } from './codex-observation-batch.js';
+import { observationMetadata, queuedObservationPrompt, boundObservationPrompt } from './codex-observation-prompt.js';
+import { extendObservationPrompt } from './observation-batch.js';
 import { logger } from '../../utils/logger.js';
 
 interface CodexConfig {
@@ -43,17 +46,6 @@ interface CodexConfig {
 }
 
 type CodexErrorKind = ConstructorParameters<typeof ClassifiedProviderError>[1]['kind'];
-
-/**
- * Every reasoning effort a Codex release has accepted. The app-server passes
- * the value through untyped, so the settings boundary checks it; an older CLI
- * or a model that serves fewer refuses the rest, which is classified as setup.
- */
-export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
-
-export function isCodexReasoningEffort(value: string): boolean {
-  return (CODEX_REASONING_EFFORTS as readonly string[]).includes(value);
-}
 
 /**
  * A 4xx Codex answers the same way every time: the model, the effort, or the
@@ -88,6 +80,50 @@ const CODEX_PROTOCOL_REFUSAL = /RPC error -3260[0-2]\b|unexpected argument|unrec
  */
 const CODEX_SERVER_FAULT = /RPC error -(?:32603|32700)\b/;
 
+/**
+ * The close handler's own prefix when the child was stopped by a signal.
+ * `signal null` is an ordinary exit. Text on that exit is read only from the
+ * recent stderr lines (CODEX_EXIT_REPORT_LINES), not the whole tail.
+ * The worker's version-mismatch recycle SIGKILLs this child.
+ */
+const CODEX_SIGNALED_EXIT = /^Codex app-server exited with code \S+ signal (?!null\b)\S+/;
+
+function isCodexSignaledExit(cause: unknown, message: string): boolean {
+  const exitSignal = (cause as { exitSignal?: unknown } | null)?.exitSignal;
+  if (typeof exitSignal === 'string' && exitSignal.length > 0 && exitSignal !== 'null') return true;
+  return CODEX_SIGNALED_EXIT.test(message);
+}
+
+const CODEX_AUTH_TEXT = /not logged in|codex login|unauthorized|authentication|ChatGPT auth|requires Codex CLI|\b40[13]\b/i;
+
+/**
+ * Trailing stderr lines of an app-server exit that can describe that exit. The
+ * close error quotes the retained tail, up to 64 KiB, so an older line must not
+ * decide the verdict. Measured on codex-cli 0.164.0: its longest refusal is an
+ * unknown flag with a tip, 7 lines with the error itself on the first, so the
+ * final line alone would miss it.
+ */
+export const CODEX_EXIT_REPORT_LINES = 7;
+
+const CODEX_APP_SERVER_EXIT = /^Codex app-server exited with code \S+ signal \S+/;
+
+/** Causes already logged for a text-heuristic auth verdict (classify runs twice per failure). */
+const loggedCodexAuthTextCauses = new WeakSet<object>();
+
+/** The text the classifier may read: an exit's recent stderr, or any other error whole. */
+function codexDecidingText(message: string): string {
+  if (!CODEX_APP_SERVER_EXIT.test(message)) return message;
+  return message.split(/\r?\n/).slice(-CODEX_EXIT_REPORT_LINES).join('\n');
+}
+
+function logCodexAuthTextHit(cause: unknown, match: string): void {
+  if (typeof cause === 'object' && cause !== null) {
+    if (loggedCodexAuthTextCauses.has(cause)) return;
+    loggedCodexAuthTextCauses.add(cause);
+  }
+  logger.warn('SDK', 'Codex auth_invalid classified from text heuristic', { match });
+}
+
 /** Sessions whose run of app-server faults is tracked at once (oldest dropped). */
 const MAX_TRACKED_FAULT_SESSIONS = 256;
 
@@ -98,6 +134,17 @@ const CODEX_REQUEST_REMEDY =
 const CODEX_ISOLATION_REMEDY =
   'Codex loaded instructions or MCP servers that the memory observer cannot switch off. Remove them from '
   + 'your Codex configuration, update the Codex CLI, or choose another observer provider.';
+
+/**
+ * The stored message is the first 500 characters, and that slice is what the
+ * cooldown and the failure log keep. A one-line `401 Unauthorized
+ * Authorization: Bearer <token>` sits entirely inside it. Drop the credential
+ * the way observer-health's scrubber does, and keep the status.
+ */
+function codexStoredMessage(message: string): string {
+  const scrubbed = message.replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, '$1 …');
+  return `Codex: ${scrubbed.slice(0, 500)}`;
+}
 
 /** Maps the app-server's structured CodexErrorInfo, which is more stable than its display text. */
 function classifyCodexErrorInfo(info: unknown): CodexErrorKind | typeof CODEX_REFUSED_REQUEST | null {
@@ -119,42 +166,68 @@ export function classifyCodexError(cause: unknown): ClassifiedProviderError {
   const structuredKind = classifyCodexErrorInfo((cause as { codexErrorInfo?: unknown } | null)?.codexErrorInfo);
   let kind: CodexErrorKind = 'transient';
   let action: string | undefined;
+  let verdictCode: string | undefined;
+  const decidingText = codexDecidingText(message);
   if (code === CODEX_NO_AGENT_MESSAGE_CODE || code === CODEX_MALFORMED_OUTPUT_CODE) {
     // A completed, billed turn whose output was missing or malformed: an
     // output failure, never resent. Decided by code, so its diagnostic counts
     // are never read as an HTTP status.
-    return new ClassifiedProviderError(`Codex: ${message.slice(0, 500)}`, {
+    return new ClassifiedProviderError(codexStoredMessage(message), {
       kind: 'unrecoverable', paidSendOutcome: 'output_failure', cause, code,
     });
+  } else if (code === CODEX_LOGIN_REQUIRED_CODE) {
+    // A missing auth.json also says ENOENT. Keep it distinct from a missing CLI.
+    kind = 'setup_required';
+    verdictCode = code;
   } else if (code === CODEX_ISOLATION_UNATTESTED_CODE) {
     kind = 'setup_required';
     action = CODEX_ISOLATION_REMEDY;
   } else if (structuredKind && structuredKind !== CODEX_REFUSED_REQUEST) {
     kind = structuredKind;
-  } else if (CODEX_SERVER_FAULT.test(message)) {
+  } else if (isCodexSignaledExit(cause, message)) {
+    // A signal stops the child (a version-mismatch recycle is SIGKILL). The
+    // close error quotes the lifetime stderr tail, so an earlier 401 line in
+    // that tail must not arm the auth cooldown. The replacement worker retries.
+    kind = 'transient';
+  } else if (CODEX_SERVER_FAULT.test(decidingText)) {
     // Whatever its text quotes (a usage limit, a login, a parser), a fault of
     // the app-server neither arms the account breaker nor holds capture
     // behind the setup gate.
     kind = 'transient';
-  } else if (code === CODEX_SETUP_REQUIRED_CODE || code === 'ENOENT' || /executable not found|command not found|ENOENT/i.test(message)) {
+  } else if (code === CODEX_SETUP_REQUIRED_CODE || code === 'ENOENT' || /executable not found|command not found|ENOENT/i.test(decidingText)) {
     // Fixed on this machine (install the CLI, `codex login`), never by retrying.
     kind = 'setup_required';
-  } else if (/not logged in|codex login|unauthorized|authentication|ChatGPT auth|requires Codex CLI|\b40[13]\b/i.test(message)) {
-    kind = 'auth_invalid';
-  } else if (/usage limit|quota|insufficient credits|plan limit|billing/i.test(message)) {
-    kind = 'quota_exhausted';
-  } else if (/rate limit|\b429\b/i.test(message)) {
-    kind = 'rate_limit';
-  } else if (/context (length|window)|prompt (is )?too long/i.test(message)) {
-    kind = 'context_overflow';
-  } else if (structuredKind === CODEX_REFUSED_REQUEST || CODEX_PROTOCOL_REFUSAL.test(message)) {
-    // Refused the same way until the settings or the CLI change: a setup
-    // failure, held behind the codex_cli gate and shown at SessionStart,
-    // never a transport blip resumed forever.
-    kind = 'setup_required';
-    action = CODEX_REQUEST_REMEDY;
+  } else {
+    // Only the matched category is kept. The surrounding stderr is arbitrary
+    // and can carry a credential (a Bearer token next to "401 Unauthorized").
+    const authMatch = decidingText.match(CODEX_AUTH_TEXT)?.[0];
+    if (authMatch) {
+      kind = 'auth_invalid';
+      // The stored message keeps only the first 500 characters, which is the
+      // oldest part of a long stderr tail, and a bearer token in that window
+      // is removed before it is stored. The matched category is what a false
+      // auth cooldown has to be checked against.
+      logCodexAuthTextHit(cause, authMatch);
+      // An exit's stderr is our reading, not the provider's reply: the
+      // session-start warning must not state it as a refusal.
+      if (CODEX_APP_SERVER_EXIT.test(message)) verdictCode = CODEX_AUTH_FROM_EXIT_TEXT_CODE;
+    } else if (/usage limit|quota|insufficient credits|plan limit|billing/i.test(decidingText)) {
+      kind = 'quota_exhausted';
+    } else if (/rate limit|\b429\b/i.test(decidingText)) {
+      kind = 'rate_limit';
+    } else if (/context (length|window)|prompt (is )?too long/i.test(decidingText)) {
+      kind = 'context_overflow';
+    } else if (structuredKind === CODEX_REFUSED_REQUEST || CODEX_PROTOCOL_REFUSAL.test(decidingText)) {
+      // Refused the same way until the settings or the CLI change: a setup
+      // failure, held behind the codex_cli gate and shown at SessionStart,
+      // never a transport blip resumed forever.
+      kind = 'setup_required';
+      action = CODEX_REQUEST_REMEDY;
+    }
   }
-  return new ClassifiedProviderError(`Codex: ${message.slice(0, 500)}`, { kind, cause, ...(action ? { action } : {}) });
+  return new ClassifiedProviderError(codexStoredMessage(message), {
+    kind, cause, ...(action ? { action } : {}), ...(verdictCode ? { code: verdictCode } : {}),
+  });
 }
 
 /**
@@ -191,7 +264,7 @@ function publishCodexFailure(error: ClassifiedProviderError): void {
       });
       break;
     case 'setup_required':
-      recordCodexCliSetupRequired(error.message, error.action);
+      recordCodexCliSetupRequired(error.message, error.action, error.code === CODEX_LOGIN_REQUIRED_CODE);
       logger.warn('SDK', 'Codex CLI or login is not set up; pausing Codex starts until a recovery probe succeeds', {
         message: error.message,
       });
@@ -203,6 +276,9 @@ function publishCodexFailure(error: ClassifiedProviderError): void {
 export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
   protected readonly providerName = 'Codex';
   protected readonly syntheticIdPrefix = 'codex';
+  protected readonly observerUsageProvider = 'codex';
+
+  protected observerUsageBilling() { return 'subscription' as const; }
   protected readonly forwardEmptyMessageResponse = true;
   /** Per session: app-server faults since its last served request (see query). */
   private readonly serverFaultsBySession = new Map<number, number>();
@@ -246,25 +322,22 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
    */
   protected override observationTurnPrompt(session: ActiveSession, first: PendingMessageWithId, prompt: ObservationPromptParts): string {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const count = boundedInteger(settings.CLAUDE_MEM_CODEX_OBSERVATION_BATCH_SIZE, 8, 32);
     const configuredChars = boundedInteger(settings.CLAUDE_MEM_CODEX_OBSERVATION_BATCH_MAX_CHARS, 32_000, 128_000);
     const maxChars = configuredChars >= 4_000 ? configuredChars : 32_000;
-    let combined = boundObservationPrompt(prompt, maxChars, observationMetadata(first));
-    for (let size = 1; size < count; size++) {
-      let addition = '';
-      const next = this.sessionManager.claimNextObservation(session.sessionDbId, candidate => {
-        if (!sameObservationContext(first, candidate)) return false;
-        // Do not add an oversized field that would need its own compression pass.
-        if ([candidate.tool_input, candidate.tool_response].some(field =>
-          (JSON.stringify(field, null, 2) ?? '').length > OBS_PROMPT_FIELD_MAX_CHARS)) return false;
-        const rawChars = JSON.stringify([candidate.tool_input, candidate.tool_response]).length;
-        addition = queuedObservationPrompt(candidate);
-        return Math.max(rawChars, addition.length) + combined.length + 2 <= maxChars;
-      });
-      if (!next) break;
-      combined += '\n\n' + addition;
-    }
-    return combined;
+    return extendObservationPrompt(first, {
+      count: boundedInteger(settings.CLAUDE_MEM_CODEX_OBSERVATION_BATCH_SIZE, 8, 32),
+      firstPrompt: boundObservationPrompt(prompt, maxChars, observationMetadata(first)),
+      claim: accepts => session.transientMessageSource
+        ? session.transientMessageSource.claimNextObservation(accepts)
+        : this.sessionManager.claimNextObservation(session.sessionDbId, accepts),
+      render: queuedObservationPrompt,
+      // Do not add an oversized field that would need its own compression pass.
+      needsOwnPass: candidate => [candidate.tool_input, candidate.tool_response].some(field =>
+        (JSON.stringify(field, null, 2) ?? '').length > OBS_PROMPT_FIELD_MAX_CHARS),
+      fits: (addition, combined, candidate) =>
+        Math.max(JSON.stringify([candidate.tool_input, candidate.tool_response]).length, addition.length)
+          + combined.length + 2 <= maxChars,
+    });
   }
 
   protected missingApiKeyError(): Error {
@@ -300,6 +373,7 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
     signal?: AbortSignal,
     perAttemptTimeoutMs?: number,
     paidSendBudget?: PaidSendBudget,
+    label?: ObserverRequestLabel,
   ): Promise<ProviderQueryResult> {
     const abortSignal = config.signal && signal
       ? AbortSignal.any([config.signal, signal])
@@ -315,9 +389,15 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
     // recorded meanwhile (each record installs a new object).
     const admittedQuota = getQuotaCooldown('codex');
     const admittedSetup = getDependencyStatus('codex_cli');
+    // Auth recovery probe: the running app-server children still hold the old
+    // OAuth token in memory. Kill the idle ones so ensureStarted() spawns
+    // fresh processes that read the current auth.json from disk.
+    if (admittedQuota?.cause === 'auth' && admittedQuota.probeClaimId !== null) {
+      await this.appServer.recycleIdle();
+    }
     let result: CodexAppServerTurnResult;
     try {
-      result = await this.runTurnWithRetry(prompt, config, timeoutMs, abortSignal, paidSendBudget);
+      result = await this.runTurnWithRetry(prompt, config, timeoutMs, abortSignal, paidSendBudget, label?.onUsage);
     } catch (error) {
       this.noteServerFault(error, config.sessionDbId);
       // A completed turn with no agent message, or with malformed structured
@@ -365,15 +445,17 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
     timeoutMs: number,
     abortSignal: AbortSignal | undefined,
     paidSendBudget: PaidSendBudget | undefined,
+    onUsage: ObserverRequestLabel['onUsage'],
   ): Promise<CodexAppServerTurnResult> {
-    return withRetry(async attemptSignal => {
+    return this.appServer.withClient((client, admittedSignal) => withRetry(async attemptSignal => {
       try {
-        return await this.appServer.runTurn({
+        return await client.runTurn({
           codexPath: config.codexPath,
           model: config.model,
           reasoningEffort: config.reasoningEffort,
           timeoutMs,
           prompt,
+          onUsage,
           signal: attemptSignal,
           // Rechecked after the wait for the serialized app-server: the request
           // this one queued behind may have found setup broken or armed the
@@ -383,7 +465,10 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
             const setup = getDependencyStatus('codex_cli');
             if (setup && isDependencyStatusInCooldown(setup, CODEX_CLI_SETUP_RECHECK_COOLDOWN_MS)) {
               throw new ClassifiedProviderError(setup.message, {
-                kind: 'setup_required', cause: null, code: CODEX_COOLDOWN_REFUSAL_CODE,
+                // The first failure owns the setup timer. A queued request
+                // withheld for missing credentials takes the normal auth discard.
+                kind: setup.loginRequired ? 'auth_invalid' : 'setup_required',
+                cause: null, code: CODEX_COOLDOWN_REFUSAL_CODE,
               });
             }
             const cooldown = getQuotaCooldown('codex');
@@ -400,7 +485,7 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
       }
       // maxRetries bounds in-place retries of refusals only (a rate limit, an
       // armed breaker); the paid-send budget bounds every resend of the batch.
-    }, { label: 'Codex', maxRetries: 1, perAttemptTimeoutMs: timeoutMs, abortSignal, paidSendBudget });
+    }, { label: 'Codex', maxRetries: 1, perAttemptTimeoutMs: timeoutMs, abortSignal: admittedSignal, paidSendBudget }), abortSignal);
   }
 }
 

@@ -9,17 +9,22 @@ import { tmpdir } from 'node:os';
 if (process.env.CLAUDE_MEM_INSTALLER_FIXTURE_CHILD !== import.meta.path) {
   describe('isolated installer fixture', () => {
     it('passes every case in a fresh Bun process', () => {
+      // The full-flow cases pay real environment probes on every run —
+      // where.exe IDE detection (~6s over a long Windows PATH), claude
+      // --version, the Git Bash preflight — so a per-test cap sized for the
+      // refusal cases turns a slow machine into a red suite. 30s covers the
+      // measured ~10s worst case; the child budget holds every case serially.
       const child = Bun.spawnSync({
-        cmd: [process.execPath, 'test', '--timeout', '10000', import.meta.path],
+        cmd: [process.execPath, 'test', '--timeout', '30000', import.meta.path],
         cwd: join(import.meta.dir, '..', '..'),
         env: { ...process.env, CLAUDE_MEM_INSTALLER_FIXTURE_CHILD: import.meta.path },
-        stdout: 'pipe', stderr: 'pipe', timeout: 45_000,
+        stdout: 'pipe', stderr: 'pipe', timeout: 180_000,
       });
       if (child.stdout) process.stdout.write(child.stdout);
       if (child.stderr) process.stderr.write(child.stderr);
       expect(child.exitCode).toBe(0);
       expect(child.success).toBe(true);
-    }, 50_000);
+    }, 210_000);
   });
 } else {
 // Run this file as its own Bun invocation. Real packaged PTY coverage is
@@ -40,8 +45,13 @@ if (originalOsDefault) {
 }
 mock.module('os', () => scopedOs);
 mock.module('node:os', () => scopedOs);
-const keys = ['CLAUDE_MEM_DATA_DIR', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'DSH_HOME', 'PATH', 'CLAUDE_MEM_SERVER_DATABASE_URL'];
+const keys = ['CLAUDE_MEM_DATA_DIR', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'DSH_HOME', 'PATH', 'CLAUDE_MEM_SERVER_DATABASE_URL',
+  'CODEX_HOME', 'KIMI_CODE_HOME', 'OPENCODE_CONFIG_DIR', 'GROK_BOT_AGENT_DATA'];
 const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+// Host directory overrides must use this fixture's isolated home too.
+delete process.env.CODEX_HOME;
+delete process.env.KIMI_CODE_HOME;
+delete process.env.OPENCODE_CONFIG_DIR;
 const priorTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
 Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
 const data = join(fixture, 'data');
@@ -54,6 +64,8 @@ process.env.CLAUDE_MEM_DATA_DIR = data;
 process.env.CLAUDE_CONFIG_DIR = join(fixture, 'claude');
 process.env.PI_CODING_AGENT_DIR = piDir;
 process.env.DSH_HOME = dshDir;
+// Grok Bot's agent-data lookup reads HOME, XDG_DATA_HOME and /home/box, not the scoped homedir(): name a missing folder.
+process.env.GROK_BOT_AGENT_DATA = join(fixture, 'grok-bot');
 process.env.PATH = bin + (process.platform === 'win32' ? ';' : ':') + (process.platform === 'win32' ? previous.PATH : '/usr/bin:/bin');
 process.env.CLAUDE_MEM_SERVER_DATABASE_URL = 'postgresql://owned-test.invalid/never-contacted';
 
@@ -96,6 +108,8 @@ mock.module('@clack/prompts', () => ({
     return selectedHosts;
   },
   select: async () => runtimeChoice,
+  // The optional email opt-in: Enter (empty) skips it.
+  text: async () => '',
   confirm: async (options: { message: string }) => {
     if (options.message === 'Install Claude Code now?') hostOffers++;
     return false;
@@ -134,6 +148,10 @@ const { detectInstalledIDEs, initialIDESelection } = await import('../../src/npx
 const loadSettings = spyOn(SettingsDefaultsManager, 'loadFromFile');
 const settingsPath = join(data, 'settings.json');
 let original: Buffer;
+// The mode the fixture provisions, captured after setup: Windows cannot
+// express POSIX owner-only bits, so the boundary check asserts the installer
+// left the mode untouched rather than a hardcoded 0o600.
+let provisionedMode: number;
 beforeEach(() => {
   for (const root of [piDir, dshDir]) { rmSync(root, { recursive: true, force: true }); mkdirSync(root, { recursive: true }); }
   rmSync(join(bin, 'claude'), { force: true });
@@ -157,6 +175,7 @@ beforeEach(() => {
   }, null, 2) + '\n');
   writeFileSync(settingsPath, original, { mode: 0o600 });
   chmodSync(settingsPath, 0o600);
+  provisionedMode = statSync(settingsPath).mode & 0o7777;
 });
 afterAll(() => {
   commandEnvironment.mockRestore();
@@ -178,7 +197,7 @@ afterAll(() => {
 });
 function expectUnchangedServerBoundary(): void {
   expect(readFileSync(settingsPath)).toEqual(original);
-  expect(statSync(settingsPath).mode & 0o7777).toBe(0o600);
+  expect(statSync(settingsPath).mode & 0o7777).toBe(provisionedMode);
   expect(bootstrapCalls).toBe(0);
   expect(httpCalls).toBe(0);
   expect(taskBatches).toBe(0);
@@ -226,6 +245,15 @@ describe('combined public installer runtime boundary', () => {
   });
 });
 describe.skipIf(process.platform === 'win32')('real Pi+DSH detection and public selection', () => {
+  it('recognizes Roo Code by the extension ID in its marketplace manifest', () => {
+    const extension = join(hostHome, '.vscode', 'extensions', 'rooveterinaryinc.roo-cline-3.53.0');
+    mkdirSync(extension, { recursive: true });
+    try {
+      expect(initialIDESelection(detectInstalledIDEs())).toContain('roo-code');
+    } finally {
+      rmSync(extension, { recursive: true, force: true });
+    }
+  });
   it('detects both configured harness roots in detector order without Claude', async () => {
     const detected = detectInstalledIDEs();
     expect(detected.find(ide => ide.id === 'pi')?.detected).toBe(true);

@@ -1,14 +1,9 @@
 import { expect, it } from 'bun:test';
-import { execFileSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-
-const chrome = Bun.which('google-chrome') ?? Bun.which('chromium')
-  ?? (existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : null);
-if (process.env.CI && !chrome) throw new Error('CI requires Chrome for live catalog request-order tests');
+import {
+  FIXTURE_PAGE_HTML, UNTHROTTLED_TIMER_FLAGS, chromeExecutablePath, compileBrowserFixture, failOnCiWithoutChrome,
+  htmlResponse, launchChrome, scriptResponse, withTimeout, type OwnedChrome,
+} from '../../helpers/chrome-devtools';
+failOnCiWithoutChrome('CI requires Chrome for live catalog request-order tests');
 
 for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', 'item-deleted', 'item-deleted-newer', 'item-deleted-stale', 'item-deleted-independent', 'item-deleted-confirmation', 'item-deleted-outside-page', 'item-deleted-outside-removed', 'item-deleted-recreated', 'item-deleted-recreated-removed', 'item-deleted-recreated-stale'] as const) {
   const staleRecreated = scenario === 'item-deleted-recreated-stale';
@@ -18,18 +13,14 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
   const again = scenario === 'item-deleted-confirmation';
   const outside = scenario.startsWith('item-deleted-outside');
   const removeOutside = scenario === 'item-deleted-outside-removed';
-  (chrome ? it : it.skip)(`catalog refresh preserves live changes: ${scenario}`, async () => {
+  (chromeExecutablePath ? it : it.skip)(`catalog refresh preserves live changes: ${scenario}`, async () => {
     let release!: () => void;
     const ready = new Promise<void>(resolve => { release = resolve; });
     let releaseFirst!:()=>void;
     const firstReady = new Promise<void>(resolve=>{releaseFirst=resolve});
     let finish!: (result: any) => void;
     const result = new Promise<any>(resolve => { finish = resolve; });
-    // The one-shot compiler exits before Chrome starts, keeping the browser
-    // phase free of shared esbuild service handles.
-    const esbuild = createRequire(import.meta.url).resolve(`@esbuild/${process.platform}-${process.arch}/${process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild'}`);
-    const bundle = execFileSync(esbuild, ['--bundle', '--loader=tsx', '--platform=browser', '--format=iife', '--define:process.env.NODE_ENV="production"', '--log-level=error'], {
-      cwd: resolve(import.meta.dir, '../../..'), encoding: 'utf8', timeout: 20000, maxBuffer: 8 * 1024 * 1024, input: `
+    const bundle = compileBrowserFixture(`
         import React, {useEffect} from 'react';
         import {createRoot} from 'react-dom/client';
         import {useSessionCatalog} from './src/ui/viewer/hooks/useSessionCatalog';
@@ -51,7 +42,7 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
           const wait=async(predicate)=>{const deadline=Date.now()+12000;while(!await predicate()){
             if(Date.now()>deadline)throw Error('Fixture timed out');await new Promise(resolve=>setTimeout(resolve,10));}};
           await fetch('/ready');
-          await wait(()=>document.getElementById('loading')?.textContent==='false' && ${scenario === 'placeholder' ? 'true' : "document.getElementById('rows').textContent.includes('owned-session')"});
+          await wait(async()=> (await (await fetch('/response-count')).json()) > 0 && document.getElementById('loading')?.textContent==='false' && ${scenario === 'placeholder' ? 'true' : "document.getElementById('rows').textContent.includes('owned-session')"});
           document.getElementById('refresh').click();
           await wait(()=>document.getElementById('loading').textContent==='true');
           if(${outside}){
@@ -100,8 +91,10 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
           await fetch('/result',{method:'POST',body:document.getElementById('rows').textContent});
         }
         run().catch(error=>fetch('/result',{method:'POST',body:JSON.stringify({error:String(error)})}));
-      ` });
+      `);
     let requests=0;
+    let responses=0;
+    const respondSessions=(body:unknown)=>{responses++;return Response.json(body);};
     let serverCount=5;
     let snapshotReady!:()=>void;
     const snapshotStarted=new Promise<void>(resolve=>{snapshotReady=resolve});
@@ -118,8 +111,9 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
     const outsideCatalog = [{...entry,started_at_epoch:101}, ...Array.from({length:99},(_,i)=>({...entry,content_session_id:`seed-${i}`,started_at_epoch:100-i}))];
     const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
       const path=new URL(request.url).pathname;
-      if(path==='/fixture.js')return new Response(bundle,{headers:{'Content-Type':'application/javascript'}});
+      if(path==='/fixture.js')return scriptResponse(bundle);
       if(path==='/ready'){markBrowserReady();return new Response('ready');}
+      if(path==='/response-count')return Response.json(responses);
       if(path==='/api/sessions'){
         const page=++requests;
         requestScopes.push(new URL(request.url).search);
@@ -128,7 +122,7 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
           const snapshot=outsideCatalog.slice(0,100).map(row=>({...row}));
           const hasMore=outsideCatalog.length>100;
           if(page>1)await ready;
-          return Response.json({sessions:snapshot,hasMore});
+          return respondSessions({sessions:snapshot,hasMore});
         }
         if(independent){
           if(page===2){serverCount++;snapshotReady();}
@@ -136,12 +130,12 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
           const recreationSnapshot={...entry,content_session_id:'outside-session',custom_title:staleRecreated&&page===3?'Old deleted title':'Recreated server title',item_count:page===1?2:staleRecreated&&page===3?4:1};
           if(page===2)await ready;
           if(page===3){confirming=true;await confirmationReady;}
-          return Response.json({sessions:[{...entry,item_count:snapshot}, ...(recreated && recreatedExists ? [recreationSnapshot] : [])],hasMore:false});
+          return respondSessions({sessions:[{...entry,item_count:snapshot}, ...(recreated && recreatedExists ? [recreationSnapshot] : [])],hasMore:false});
         }
         if(page===3)latestStarted();
         if(page===2 && scenario==='overlap')await firstReady;
         else if(page>1)await ready;
-        return Response.json({sessions:scenario==='placeholder'?[]:[{...entry,item_count:page>1 && (scenario==='fresh'||scenario==='item-deleted-newer')?8:page===2&&scenario==='item-deleted-stale'?7:5}],hasMore:false});
+        return respondSessions({sessions:scenario==='placeholder'?[]:[{...entry,item_count:page>1 && (scenario==='fresh'||scenario==='item-deleted-newer')?8:page===2&&scenario==='item-deleted-stale'?7:5}],hasMore:false});
       }
       if(path==='/recreated'){recreatedExists=true;return new Response('ok');}
       if(path==='/recreated-removed'){recreatedExists=false;return new Response('ok');}
@@ -155,18 +149,14 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
       if(path==='/latest-requested'){await latestRequested;return new Response('ok');}
       if(path==='/release'){release();return new Response('ok');}
       if(path==='/result'){finish(await request.json());return new Response('ok');}
-      return new Response('<div id="root"></div><script src="/fixture.js"></script>',{headers:{'Content-Type':'text/html'}});
+      return htmlResponse(FIXTURE_PAGE_HTML);
     }});
-    const profile=mkdtempSync(join(tmpdir(),'claude-mem-catalog-count-'));
-    const child=Bun.spawn([chrome!,'--headless','--no-sandbox','--disable-gpu','--disable-background-networking',
-      '--disable-background-timer-throttling','--disable-renderer-backgrounding',
-      '--no-first-run',`--user-data-dir=${profile}`,server.url.href],{stdout:'ignore',stderr:'ignore'});
-    let timer:ReturnType<typeof setTimeout>|undefined;
+    let chrome:OwnedChrome|undefined;
     try{
+      chrome=launchChrome(server.url.href,{profilePrefix:'claude-mem-catalog-count-',extraFlags:UNTHROTTLED_TIMER_FLAGS});
       // Separate Chrome's cold start from the fixture's request choreography.
-      await Promise.race([browserReady,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Catalog browser did not become ready')),30000);})]);
-      clearTimeout(timer);
-      const actual:any=await Promise.race([result,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Browser result timed out')),25000);})]);
+      await withTimeout(browserReady,30000,'Catalog browser did not become ready');
+      const actual:any=await withTimeout(result,25000,'Browser result timed out');
       if(outside){
         expect(actual).toHaveLength(removeOutside?100:101);
         expect(outsideCatalog).toHaveLength(removeOutside?100:101);
@@ -193,7 +183,7 @@ for (const scenario of ['stale', 'fresh', 'placeholder', 'removed', 'overlap', '
         expect(actual[0].custom_title).toBe(scenario==='placeholder'?null:'Server title');
       }
     }finally{
-      clearTimeout(timer);releaseFirst();release();confirmRelease();child.kill();await child.exited;server.stop(true);rmSync(profile,{recursive:true,force:true});
+      releaseFirst();release();confirmRelease();await chrome?.close();server.stop(true);
     }
   },80000);
 }

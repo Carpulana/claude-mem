@@ -49,7 +49,8 @@
 
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { ensureObserverSessionsDir } from '../shared/paths.js';
-import { recordObserverToolAttempt } from '../utils/observer-audit.js';
+import { CLAUDE_EFFORTS, parseClaudeEffort, type ClaudeEffort } from '../ui/provider-options.js';
+import { recordObserverToolAttempt, type ObserverToolAttempt } from '../utils/observer-audit.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -97,15 +98,119 @@ export const OBSERVER_DISALLOWED_TOOLS = [
  *
  * ListAgents rides along because it is how a session finds peers to address.
  * Denying the send while leaving discovery open is half a boundary.
+ *
+ * The deny-list only covers what the Observer sends. Claude Code also gives
+ * every session an inbox, and a message another session drops in it starts a
+ * turn whose reply can be stored as a memory of the wrong work (#6350).
+ * `crossSessionInbound: 'refuse'` in buildHardenedSdkOptions closes that side.
  */
+
+/**
+ * The Observer thinking policy for one generation. `disabled` is the shipped
+ * default; `'omit'` (the sentinel) leaves thinking to the CLI's model default;
+ * `{ type: 'adaptive' }` and an `{ type: 'enabled', budgetTokens }` object pass
+ * through verbatim.
+ * Behavior-only in every case — none of these touch the lockdown boundary.
+ */
+export type ObserverThinkingOption = Options['thinking'] | 'omit';
+
+/**
+ * Budget assumed by `CLAUDE_MEM_OBSERVER_THINKING=enabled` with no `:budget`.
+ * Reason: provider minimum. Anthropic's extended thinking requires
+ * budget_tokens >= 1024, so this is the smallest budget the API accepts.
+ */
+export const DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS = 1024;
+
+/**
+ * Parse the `CLAUDE_MEM_OBSERVER_THINKING` setting
+ * (`disabled | adaptive | enabled[:budget] | omit`, case-insensitive). Models
+ * from Claude Haiku 5.5 on accept only adaptive thinking and reject an
+ * `enabled` budget with HTTP 400, so `adaptive` is how they think. The empty/absent
+ * value parses as `disabled` — the historical behavior — and an unrecognized
+ * value falls back to `disabled` with a warn rather than guessing (#4732).
+ */
+export function resolveObserverThinkingOption(raw: string | undefined): ObserverThinkingOption {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (value === 'omit') return 'omit';
+  if (value === 'adaptive') return { type: 'adaptive' };
+  if (value === 'enabled' || value.startsWith('enabled:')) {
+    const budgetRaw = value.slice('enabled:'.length);
+    const budget = parseInt(budgetRaw, 10);
+    if (budgetRaw !== '' && Number.isFinite(budget) && budget >= DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS) {
+      return { type: 'enabled', budgetTokens: budget };
+    }
+    if (budgetRaw !== '' && Number.isFinite(budget) && budget > 0) {
+      // The API rejects a smaller budget with a 400 on every request.
+      logger.warn('SDK', `Raising the CLAUDE_MEM_OBSERVER_THINKING budget "${budgetRaw}" to the API minimum ${DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS}`);
+      return { type: 'enabled', budgetTokens: DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS };
+    }
+    if (budgetRaw !== '') {
+      logger.warn('SDK', `Ignoring the non-positive CLAUDE_MEM_OBSERVER_THINKING budget "${budgetRaw}"; using ${DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS}`);
+    }
+    return { type: 'enabled', budgetTokens: DEFAULT_OBSERVER_THINKING_BUDGET_TOKENS };
+  }
+  if (value !== '' && value !== 'disabled') {
+    logger.warn('SDK', `Ignoring unrecognized CLAUDE_MEM_OBSERVER_THINKING value "${raw}"; keeping thinking disabled (supported: disabled | adaptive | enabled[:budget] | omit)`);
+  }
+  return { type: 'disabled' };
+}
+
+/**
+ * An effort setting as the level to send (#8040). Unlike thinking, effort has
+ * no shipped default: unset sends nothing and the model's own level applies.
+ * An unrecognized value is treated as unset, with a warn.
+ */
+export function resolveClaudeEffort(
+  raw: string | undefined,
+  setting: 'CLAUDE_MEM_OBSERVER_EFFORT' | 'CLAUDE_MEM_WORK_VIEW_CLAUDE_EFFORT',
+): ClaudeEffort | undefined {
+  const effort = parseClaudeEffort(raw);
+  if (!effort && String(raw ?? '').trim()) {
+    logger.warn('SDK', `Ignoring unrecognized ${setting} value "${raw}"; sending no effort (supported: ${CLAUDE_EFFORTS.join(' | ')})`);
+  }
+  return effort;
+}
+
+/**
+ * Fixed session titles (#6503). Without a title, the Claude Code CLI sends a
+ * second /v1/messages request on each new session to name it from the first
+ * prompt. These sessions are internal (claude-mem excludes the
+ * observer-sessions project everywhere it lists sessions), so a fixed name is
+ * all they need, and the CLI skips that request. Behavior-only: no lockdown layer.
+ */
+export const SDK_SESSION_TITLES: Record<HardenedSdkOptionsInput['source'], string> = {
+  Observer: 'claude-mem observer',
+  KnowledgeAgent: 'claude-mem knowledge agent',
+  TopOfMind: 'claude-mem top of mind',
+  MyWork: 'claude-mem card summary',
+};
 
 export interface HardenedSdkOptionsInput {
   /** Which call site is constructing options — flows into audit entries. */
-  source: 'Observer' | 'KnowledgeAgent';
+  source: ObserverToolAttempt['source'];
   /** Identifiers carried into the audit log for post-incident correlation. */
   sessionDbId?: number;
   contentSessionId?: string;
   project?: string;
+
+  /**
+   * Observer thinking policy (#4732). Honored for every source but one:
+   * KnowledgeAgent leaves thinking to the CLI, whatever this says. Defaults
+   * to `disabled` when the caller passes nothing, preserving the shipped
+   * behavior for Anthropic-native endpoints; an always-thinking gateway
+   * upstream rejects `disabled` with HTTP 400/1210, so operators can set
+   * `omit` (or an enabled budget) via CLAUDE_MEM_OBSERVER_THINKING, and the
+   * provider strips the param itself after one such rejection.
+   */
+  thinking?: ObserverThinkingOption;
+
+  /**
+   * Effort level (#8040), sent for whichever source passes one; absent sends
+   * nothing. `xhigh` and `max` go out as `high` while Haiku thinking is pinned
+   * off. Set only from claude-mem's own settings, never from
+   * CLAUDE_CODE_EFFORT_LEVEL (#2357).
+   */
+  effort?: Options['effort'];
 
   // Pass-through fields the caller still owns:
   model: string;
@@ -120,6 +225,34 @@ export interface HardenedSdkOptionsInput {
   resume?: string;
   /** SDK SpawnFactory — typed via the SDK's own Options field. */
   spawnClaudeCodeProcess?: Options['spawnClaudeCodeProcess'];
+  /**
+   * System framing for the observer generation. KnowledgeAgent and one-turn
+   * helpers leave this unset; the observer passes its fixed instructions so a
+   * summary request is not read as an instruction from the observed session
+   * (#7041).
+   */
+  systemPrompt?: Options['systemPrompt'];
+}
+
+function normalizeModelForThinking(model: string): string {
+  return model.trim().replace(/(?:\[1m\])+$/i, '').trim().toLowerCase();
+}
+
+function shouldPinHaikuThinking(model: string, env: NodeJS.ProcessEnv): boolean {
+  // Gateways can map Claude model names to upstreams that reject disabled thinking.
+  if (env.ANTHROPIC_BASE_URL && !/^https:\/\/api\.anthropic\.com\/?$/i.test(env.ANTHROPIC_BASE_URL)) {
+    return false;
+  }
+  const cloudFlags = [env.CLAUDE_CODE_USE_BEDROCK, env.CLAUDE_CODE_USE_VERTEX, env.CLAUDE_CODE_USE_FOUNDRY];
+  if (cloudFlags.some(value => value && !/^(?:0|false)$/i.test(value.trim()))) return false;
+
+  const requested = normalizeModelForThinking(model);
+  // --model haiku uses the main model override. SMALL_FAST_MODEL is for helpers.
+  const haiku = requested === 'haiku'
+    ? normalizeModelForThinking(env.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? 'haiku')
+    : requested;
+  // A dated Haiku 5.5 snapshot takes the same request shape as the alias.
+  return haiku === 'haiku' || /^claude-haiku-5-5(?:-\d{8})?$/.test(haiku);
 }
 
 /**
@@ -152,16 +285,44 @@ export function buildHardenedSdkOptions(input: HardenedSdkOptionsInput): Options
     };
   };
 
+  const thinking = input.source !== 'KnowledgeAgent' && input.thinking !== 'omit'
+    ? input.thinking ?? { type: 'disabled' as const }
+    : undefined;
+  // Claude Code 2.1.337 sends adaptive thinking for Haiku 5.5 even with
+  // --thinking=disabled. Its disable flag stops the CLI from generating the
+  // clear_thinking edit. The body override keeps thinking explicitly disabled
+  // on the wire. Both settings belong to this child, outside the inherited env.
+  const pinHaikuThinking = thinking?.type === 'disabled' && shouldPinHaikuThinking(input.model, input.env);
+  // Haiku 5.5 accepts disabled thinking only at effort high or below; xhigh and
+  // max are a 400. The CLI does not lower them, because the pin bypasses its
+  // check, so send high here, as Claude Code does for Opus 5 (#8040).
+  const effort = pinHaikuThinking && (input.effort === 'xhigh' || input.effort === 'max') ? 'high' : input.effort;
+
   return {
     model: input.model,
     cwd: input.cwd ?? ensureObserverSessionsDir(),
     env: input.env,
     pathToClaudeCodeExecutable: input.pathToClaudeCodeExecutable,
+    title: SDK_SESSION_TITLES[input.source],
     ...(input.abortController ? { abortController: input.abortController } : {}),
     ...(input.resume ? { resume: input.resume } : {}),
     ...(input.spawnClaudeCodeProcess ? { spawnClaudeCodeProcess: input.spawnClaudeCodeProcess } : {}),
-    // Observer thinking is behavior-only and does not participate in the lockdown boundary.
-    ...(input.source === 'Observer' ? { thinking: { type: 'disabled' as const } } : {}),
+    ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(effort ? { effort } : {}),
+    // This child's own --settings. `settingSources: []` below does not drop it.
+    // Kept on argv: Claude Code before 2.1.327 cannot read it from stdin, and
+    // it holds nothing secret.
+    settingsDelivery: 'argv',
+    settings: JSON.stringify({
+      crossSessionInbound: 'refuse',                  // no messages from other sessions
+      ...(pinHaikuThinking
+        ? { env: {
+            CLAUDE_CODE_DISABLE_THINKING: '1',
+            CLAUDE_CODE_EXTRA_BODY: JSON.stringify({ thinking }),
+          } }
+        : {}),
+    }),
 
     // === Tool lockdown (defense-in-depth) ===
     tools: [],                                        // belt: disable ALL built-in tools

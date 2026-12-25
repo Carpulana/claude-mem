@@ -58,7 +58,14 @@
 // timeout.
 
 import { logger } from '../../utils/logger.js';
+import { classifySyncAuthFailure, friendlySyncError, type SyncAuthFailure } from '../../shared/sync-health.js';
+import { isLoopbackHostname } from '../../shared/worker-url.js';
+import { ResponseBodyTooLargeError } from '../../shared/capped-error-body.js';
+import type { SyncDownloadStatus } from '../../shared/viewer-sync-status.js';
 import type { SyncApply, SyncOp, UndecodableOp } from './SyncApply.js';
+import { SYNC_CAPABILITIES, SYNC_CAPABILITIES_HEADER, TOP_OF_MIND_CATCH_UP_ONLY } from './sync-capabilities.js';
+import { TOP_OF_MIND_PROJECT } from '../work-view/top-of-mind-lists.mjs';
+import { readSyncErrorBody, readSyncJson } from './http-body.js';
 import {
   assertCanonicalDecimal,
   canonicalDecimalToSafeInteger,
@@ -89,22 +96,40 @@ function localPayload(payload: Record<string, unknown> | null): Record<string, u
       result[key] = canonicalDecimalToSafeInteger(value, key);
     } else if (LOCAL_JSON_FIELDS.has(key)) {
       result[key] = canonicalJson(value);
-    } else if (key === 'metadata') {
+    } else if (key === 'metadata' || key === 'fields') {
+      // Stored as JSON text locally: observation metadata, work-state fields.
       result[key] = canonicalJson(value);
     }
   }
   return result;
 }
 
-function decodeChanges(values: unknown[]): Array<SyncOp | UndecodableOp> {
+/** Hub changes as SyncApply takes them; one that cannot be decoded is returned as UndecodableOp. */
+export function decodeChanges(values: unknown[]): Array<SyncOp | UndecodableOp> {
   return values.map((value): SyncOp | UndecodableOp => {
-    let decoded: ReturnType<typeof decodeHubChange>;
     try {
-      decoded = decodeHubChange(value as CanonicalHubChange);
+      const decoded = decodeHubChange(value as CanonicalHubChange);
+      const body = decoded.body;
+      return {
+        seq: decoded.seq,
+        kind: body.kind,
+        origin_device: body.origin_device_id,
+        origin_id: body.origin_local_id ?? body.id.slice('mutation:'.length),
+        rev: body.entity_rev,
+        body: canonicalJson(body.kind === 'mutation' ? body.mutation : localPayload(body.payload)),
+        server_ts: decoded.server_ts,
+        entity_id: body.id,
+        entity_rev: body.entity_rev,
+        operation_sha256: decoded.operation_sha256,
+        deleted: body.deleted,
+        deleted_at: body.deleted_at,
+      };
     } catch (error) {
       // One change we cannot decode must not fail the whole page forever:
       // keep its seq (the page stays contiguous) and let SyncApply set it
-      // aside. A change without a valid seq is a broken page — that throws.
+      // aside. This includes valid wire uint64s that cannot be represented
+      // by local numeric columns. A change without a valid seq is a broken
+      // page — that throws.
       const seq = assertCanonicalDecimal((value as { seq?: unknown } | null)?.seq, { positive: true });
       return {
         seq,
@@ -112,22 +137,24 @@ function decodeChanges(values: unknown[]): Array<SyncOp | UndecodableOp> {
         raw: JSON.stringify(value),
       };
     }
-    const body = decoded.body;
-    return {
-      seq: decoded.seq,
-      kind: body.kind,
-      origin_device: body.origin_device_id,
-      origin_id: body.origin_local_id ?? body.id.slice('mutation:'.length),
-      rev: body.entity_rev,
-      body: canonicalJson(body.kind === 'mutation' ? body.mutation : localPayload(body.payload)),
-      server_ts: decoded.server_ts,
-      entity_id: body.id,
-      entity_rev: body.entity_rev,
-      operation_sha256: decoded.operation_sha256,
-      deleted: body.deleted,
-      deleted_at: body.deleted_at,
-    };
   });
+}
+
+/**
+ * True for an op an `only=top-of-mind` page may carry: a work_state row under
+ * the top-of-mind project, a work_state tombstone (its payload is gone), or a
+ * change this build cannot decode (set aside like any other).
+ */
+function isTopOfMindCatchUpOp(op: SyncOp | UndecodableOp): boolean {
+  if ('undecodable' in op) return true;
+  if (op.kind !== 'work_state') return false;
+  if (op.deleted === true) return true;
+  try {
+    const payload = JSON.parse(op.body) as { project?: unknown } | null;
+    return payload !== null && typeof payload === 'object' && payload.project === TOP_OF_MIND_PROJECT;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -158,11 +185,14 @@ interface RealtimeGrant {
   channelTopic: string;
 }
 
-class RealtimeTokenError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
+class SyncRequestError extends Error {
+  readonly authFailure: SyncAuthFailure | null;
+  constructor(readonly status: number, label: string, body: string) {
+    super(friendlySyncError(`${label} ${status}: ${body}`).slice(0, 500));
+    this.authFailure = classifySyncAuthFailure(status, body);
   }
 }
+class RealtimeTokenError extends SyncRequestError {}
 
 /** Phoenix vsn 1.0.0 frame (object form). */
 interface PhoenixFrame {
@@ -171,6 +201,24 @@ interface PhoenixFrame {
   payload?: unknown;
   ref?: unknown;
   join_ref?: unknown;
+}
+
+/**
+ * The realtime grant's socket URL must be encrypted unless it points at the
+ * loopback host (the local dev/test server). A `ws://` socket to a remote hub
+ * carries the grant `access_token` and the `apikey` in cleartext, so it is
+ * refused; the hub completes over the already-validated https/token surface.
+ */
+export function isAcceptableRealtimeUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'wss:') return true;
+  if (url.protocol === 'ws:') return isLoopbackHostname(url.hostname);
+  return false;
 }
 
 export interface SyncClientOptions {
@@ -257,6 +305,16 @@ export interface SyncClientOptions {
   random?: () => number;
   /** After realtime-token answers 404 (no Realtime on the server), re-probe this often. Default 1h. */
   realtimeUnavailableRetryMs?: number;
+  /**
+   * The one-time top-of-mind catch-up waits this long after the first
+   * successful pull of the process (off the hot path). Default 15 s.
+   */
+  topOfMindCatchUpDelayMs?: number;
+}
+
+/** Replica-only workers have no active sessions, so their safety poll must still be prompt. */
+export function keepPullingOptions(enabled: boolean): Pick<SyncClientOptions, 'idlePollMs' | 'suspendAfterMs'> {
+  return enabled ? { idlePollMs: 30_000, suspendAfterMs: Number.POSITIVE_INFINITY } : {};
 }
 
 interface ChangesPage {
@@ -300,6 +358,16 @@ export class SyncClient {
   private readonly onRealtimeCaughtUpChange: ((caughtUp: boolean) => void) | null;
   private readonly random: () => number;
   private readonly realtimeUnavailableRetryMs: number;
+  private readonly topOfMindCatchUpDelayMs: number;
+
+  /**
+   * The one-time top-of-mind catch-up, per process: `unchecked` until the
+   * first pull reads the marker, `pending` while this database still needs
+   * it, `done` once it finished or this process already tried (a failed or
+   * unsupported attempt waits for the next start).
+   */
+  private topOfMindCatchUp: 'unchecked' | 'pending' | 'done' = 'unchecked';
+  private topOfMindCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** Pending min-gap follow-up pull (page cap, unmet announced head, pre-join cycle). */
@@ -309,6 +377,12 @@ export class SyncClient {
   private pulling = false;
   private lastActiveAt = 0;
   private lastPullFinishedAt = 0;
+  private lastAttemptAt: number | null = null;
+  private lastSuccessAt: number | null = null;
+  private lastPullError: string | null = null;
+  private nextScheduledAt: number | null = null;
+  private viewerActive = false;
+  private httpCaughtUp = false;
   /** 0 = healthy; doubles per consecutive failed cycle. */
   private backoffMs = 0;
   /** Hints and socket recovery must wait for the failed HTTP pull's retry. */
@@ -401,12 +475,51 @@ export class SyncClient {
     this.onRealtimeCaughtUpChange = options.onRealtimeCaughtUpChange ?? null;
     this.random = options.random ?? Math.random;
     this.realtimeUnavailableRetryMs = options.realtimeUnavailableRetryMs ?? 3_600_000;
+    this.topOfMindCatchUpDelayMs = options.topOfMindCatchUpDelayMs ?? 15_000;
+  }
+
+  /** Pure status evidence: never schedules work or changes the cursor. */
+  status(): SyncDownloadStatus {
+    const next = Math.max(this.authPausedUntil, this.transientRetryAt, this.nextScheduledAt ?? 0);
+    return {
+      started: this.started && !this.stopped, inFlight: this.pulling, suspended: this.suspended,
+      authPaused: this.authPausedUntil > this.now(), lastAttemptAt: this.lastAttemptAt,
+      lastSuccessAt: this.lastSuccessAt, lastError: this.lastPullError,
+      nextRetryAt: next > this.now() ? next : null,
+      epoch: this.apply.getEpoch(), cursor: this.apply.getCursor(),
+      mode: this.socketLive ? 'realtime' : 'polling',
+      realtimeAvailable: !this.wsEnabled || this.realtimeUnavailable ? false : this.realtimeGrant ? true : null,
+      socketLive: this.socketLive, caughtUp: this.httpCaughtUp && !this.isAnnouncedHeadAheadOfCursor(),
+    };
+  }
+
+  /** One aggregate visibility transition; leases are owned by ViewerActivity. */
+  setViewerActive(active: boolean): void {
+    if (this.viewerActive === active) return;
+    this.viewerActive = active;
+    if (this.stopped || !this.started) return;
+    if (active) {
+      this.lastActiveAt = this.now();
+      this.resumeIfSuspended();
+      const delay = Math.max(0, this.authPausedUntil - this.now(), this.transientRetryAt - this.now(), this.lastPullFinishedAt + this.minPullGapMs - this.now());
+      this.schedule(delay);
+    } else {
+      const delay = this.currentDelay();
+      if (delay !== null) this.schedule(Math.max(delay, this.authPausedUntil - this.now(), this.transientRetryAt - this.now()));
+    }
   }
 
   /** Kick an immediate catch-up pull, then run the cadence loop. */
   start(): void {
     if (this.started || this.stopped) return;
     this.started = true;
+    // Once per database: work_state ops an older build could not decode.
+    try {
+      this.apply.replaySetAsideWorkState(decodeChanges);
+    } catch (error) {
+      logger.warn('SYNC_CLIENT', 'Replaying set-aside work_state ops failed; the next start retries', {},
+        error instanceof Error ? error : new Error(String(error)));
+    }
     this.lastActiveAt = this.now(); // boot grace: idle tier, not insta-suspend
     this.schedule(0);
     // Realtime, fully firewalled: a throwing connect path must never
@@ -423,6 +536,7 @@ export class SyncClient {
 
   stop(): void {
     this.stopped = true;
+    this.nextScheduledAt = null;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -434,6 +548,10 @@ export class SyncClient {
     if (this.followUpPullTimer) {
       clearTimeout(this.followUpPullTimer);
       this.followUpPullTimer = null;
+    }
+    if (this.topOfMindCatchUpTimer) {
+      clearTimeout(this.topOfMindCatchUpTimer);
+      this.topOfMindCatchUpTimer = null;
     }
     this.setSocketLive(false);
     this.teardownSocket();
@@ -466,9 +584,16 @@ export class SyncClient {
       if (this.stopped || !this.started) return;
       // head_seq only arrives from a SUCCESSFUL push: the server accepts
       // these credentials again, so lift a pull-side auth pause now.
+      const wasAuthPaused = this.authPausedUntil !== 0;
       this.clearAuthPause();
       const head = assertCanonicalDecimal(headSeq);
-      if (compareCanonicalDecimals(head, this.apply.getCursor()) <= 0) return;
+      if (compareCanonicalDecimals(head, this.apply.getCursor()) <= 0) {
+        // A successful push can restore credentials without advancing the log.
+        // Do not leave the old hour-long auth retry as the next health check.
+        if (wasAuthPaused) this.schedule(Math.max(0, this.transientRetryAt - this.now(), this.lastPullFinishedAt + this.minPullGapMs - this.now()));
+        return;
+      }
+      this.httpCaughtUp = false;
       this.resumeIfSuspended(); // socket back up alongside the loop
       this.schedule(Math.max(0, this.transientRetryAt - this.now()));
     } catch (error) {
@@ -529,8 +654,10 @@ export class SyncClient {
   private schedule(delayMs: number): void {
     if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
+    this.nextScheduledAt = this.now() + delayMs;
     const timer = setTimeout(() => {
       this.timer = null;
+      this.nextScheduledAt = null;
       void this.tick();
     }, delayMs);
     (timer as { unref?: () => void }).unref?.(); // never hold the process open
@@ -596,7 +723,7 @@ export class SyncClient {
     const now = this.now();
     let active = false;
     try {
-      active = this.isSessionActive?.() ?? false;
+      active = this.viewerActive || (this.isSessionActive?.() ?? false);
     } catch (error) {
       active = false;
       try {
@@ -622,8 +749,9 @@ export class SyncClient {
    * One pull cycle: page through /changes until !more, the page cap, or the
    * deadline. Single-flight. Applies each page through SyncApply (which owns
    * the cursor) and handles epoch resets by simply continuing — the cursor is
-   * already back at 0, so the next iteration re-pulls from the start. Never
-   * throws.
+   * already back at 0, so the next iteration re-pulls from the start. A page
+   * over the response cap is asked for again from the same cursor with half as
+   * many ops. Never throws.
    */
   private async pullCycle(deadlineMs: number): Promise<void> {
     if (this.pulling) return;
@@ -631,6 +759,10 @@ export class SyncClient {
     // session-start pulls — the same credentials cannot succeed sooner.
     if (this.authPausedUntil > this.now()) return;
     this.pulling = true;
+    this.lastAttemptAt = this.now();
+    // Before this cycle moves the cursor: a database still at cursor 0 gets
+    // every top-of-mind row from the main pull itself.
+    this.checkTopOfMindCatchUp();
     // Catch-up accounting: only a cycle that began after the current join
     // can prove the gap since the socket was down is closed.
     const liveGenerationAtStart = this.socketLive ? this.liveGeneration : null;
@@ -639,6 +771,7 @@ export class SyncClient {
     let hitPageCap = false;
     try {
       let pages = 0;
+      let pageLimit = this.pageLimit;
       for (;;) {
         if (this.stopped) return;
         const remaining = deadlineMs - this.now();
@@ -646,33 +779,54 @@ export class SyncClient {
         const cursor = this.apply.getCursor();
 
         const res = await this.fetchImpl(
-          `${this.hubUrl}/v1/sync/changes?since=${cursor}&limit=${this.pageLimit}`,
+          `${this.hubUrl}/v1/sync/changes?since=${cursor}&limit=${pageLimit}`,
           {
             method: 'GET',
+            // Token-bearing: never follow a redirect to another origin.
+            redirect: 'error',
             headers: this.hubHeaders(),
             // Plain short request — never a held connection (directive #4).
             signal: AbortSignal.timeout(Math.max(1, Math.min(this.requestTimeoutMs, remaining))),
           }
         );
         if (!res.ok) {
-          const body = (await res.text().catch(() => '')).slice(0, 200);
-          throw new Error(`sync hub pull ${res.status}: ${body}`);
+          const body = await readSyncErrorBody(res).catch(() => '');
+          throw new SyncRequestError(res.status, 'sync hub pull', body);
         }
-        const page = await res.json() as ChangesPage | null;
+        // Bounded: a hostile or broken hub must not make the worker buffer a whole page it
+        // will not parse. readSyncJson refuses a body past MAX_SYNC_RESPONSE_BYTES.
+        let page: ChangesPage | null;
+        try {
+          page = await readSyncJson<ChangesPage | null>(res);
+        } catch (error) {
+          // A legal page can pass the cap too, and the same request would fail
+          // the same way forever. Nothing was applied and the cursor has not
+          // moved, so ask for fewer ops from the same place. At one op the body
+          // is not a legal page, and the failure is recorded like any other.
+          if (!(error instanceof ResponseBodyTooLargeError) || pageLimit <= 1) throw error;
+          const smallerPageLimit = Math.max(1, Math.floor(pageLimit / 2));
+          logger.info('SYNC_CLIENT', 'Sync page is over the response cap; asking for fewer changes', {
+            cursor, pageLimit, smallerPageLimit, capBytes: error.maxBytes,
+          });
+          pageLimit = smallerPageLimit;
+          continue;
+        }
         if (!page || page.protocol_version !== 2 || !Array.isArray(page.ops)) {
           throw new Error('sync hub pull: malformed /changes response');
         }
         const epoch = assertCanonicalDecimal(page.epoch);
-        assertCanonicalDecimal(page.head_seq);
+        const headSeq = assertCanonicalDecimal(page.head_seq);
         if (typeof page.more !== 'boolean') throw new Error('sync hub pull: more must be boolean');
         if (this.stopped) return;
 
         const decodedOps = decodeChanges(page.ops);
         const result = this.apply.applyOps(decodedOps, {
           epoch,
+          headSeq,
           requireContiguous: true,
         });
         pages++;
+        pageLimit = this.pageLimit;
 
         if (result.epochReset) {
           // applyOps discarded the page and reset the cursor to 0; loop to
@@ -685,7 +839,9 @@ export class SyncClient {
           continue;
         }
 
-        // A page applied — the pipeline is healthy.
+        // A validated page applied — even an empty page proves HTTP progress.
+        this.lastSuccessAt = this.now();
+        this.lastPullError = null;
         this.failStreak = 0;
         this.failCursor = null;
         this.backoffMs = 0;
@@ -708,7 +864,114 @@ export class SyncClient {
     } finally {
       this.pulling = false;
       this.lastPullFinishedAt = this.now();
+      this.httpCaughtUp = succeeded && reachedHead;
       this.settleRealtimeCatchUp(liveGenerationAtStart, succeeded, reachedHead, hitPageCap);
+      if (succeeded) this.scheduleTopOfMindCatchUp();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // One-time top-of-mind catch-up (docs: the shared top-of-mind contract,
+  // "Older computers never see these rows")
+  //
+  // The hub holds top-of-mind rows back from a pull without the
+  // `top-of-mind-lists` capability, and the cursor moves past them. A
+  // database that pulled under an older build therefore lacks rows below its
+  // cursor. Once per database, after the first successful pull of a process
+  // and a short delay, page `only=top-of-mind` from 0 and apply those ops
+  // without moving the cursor. Pull-only: it never pushes and never blocks a
+  // prompt. An older hub (400/404, or a page that is not only top-of-mind
+  // ops) and any failure leave the marker unset: the next start tries again.
+  // -------------------------------------------------------------------------
+
+  private checkTopOfMindCatchUp(): void {
+    if (this.topOfMindCatchUp !== 'unchecked') return;
+    try {
+      if (this.apply.hasTopOfMindCatchUp()) {
+        this.topOfMindCatchUp = 'done';
+      } else if (this.apply.getCursor() === '0') {
+        // Nothing pulled yet: every pull from here carries the capability.
+        this.apply.markTopOfMindCatchUp();
+        this.topOfMindCatchUp = 'done';
+      } else {
+        this.topOfMindCatchUp = 'pending';
+      }
+    } catch (error) {
+      this.topOfMindCatchUp = 'done';
+      logger.debug('SYNC_CLIENT', 'Top-of-mind catch-up check failed; the next start retries', {},
+        error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private scheduleTopOfMindCatchUp(): void {
+    if (this.stopped || this.topOfMindCatchUp !== 'pending' || this.topOfMindCatchUpTimer) return;
+    const timer = setTimeout(() => {
+      this.topOfMindCatchUpTimer = null;
+      void this.runTopOfMindCatchUp();
+    }, this.topOfMindCatchUpDelayMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.topOfMindCatchUpTimer = timer;
+  }
+
+  /** Never throws. One attempt per process; the marker is set only when every page applied. */
+  private async runTopOfMindCatchUp(): Promise<void> {
+    if (this.stopped || this.topOfMindCatchUp !== 'pending') return;
+    if (this.authPausedUntil > this.now() || this.transientRetryAt > this.now()) {
+      // The pull lane is waiting out a failure; try after its next success.
+      return;
+    }
+    this.topOfMindCatchUp = 'done';
+    let since = '0';
+    let applied = 0;
+    let pages = 0;
+    try {
+      for (;;) {
+        if (this.stopped) return;
+        const res = await this.fetchImpl(
+          `${this.hubUrl}/v1/sync/changes?since=${since}&limit=${this.pageLimit}&only=${TOP_OF_MIND_CATCH_UP_ONLY}`,
+          {
+            method: 'GET',
+            redirect: 'error',
+            headers: this.hubHeaders(),
+            signal: AbortSignal.timeout(this.requestTimeoutMs),
+          },
+        );
+        if (res.status === 400 || res.status === 404) {
+          await readSyncErrorBody(res).catch(() => '');
+          logger.debug('SYNC_CLIENT', 'Sync hub has no top-of-mind catch-up yet; the next start asks again', { status: res.status });
+          return;
+        }
+        if (!res.ok) {
+          const body = await readSyncErrorBody(res).catch(() => '');
+          throw new SyncRequestError(res.status, 'sync hub top-of-mind catch-up', body);
+        }
+        const page = await readSyncJson<ChangesPage | null>(res);
+        if (!page || page.protocol_version !== 2 || !Array.isArray(page.ops) || typeof page.more !== 'boolean') {
+          throw new Error('sync hub top-of-mind catch-up: malformed /changes response');
+        }
+        const epoch = assertCanonicalDecimal(page.epoch);
+        if (this.stopped) return;
+        const ops = decodeChanges(page.ops);
+        if (!ops.every(isTopOfMindCatchUpOp)) {
+          // A hub that ignores `only` answers with the ordinary log.
+          logger.debug('SYNC_CLIENT', 'Sync hub ignored only=top-of-mind; the next start asks again');
+          return;
+        }
+        // Fails (nothing applied) when the hub's epoch is not the stored one:
+        // the main pull's reset re-pulls everything with the capability.
+        applied += this.apply.applyOps(ops, { epoch, keepCursor: true }).applied;
+        pages++;
+        if (!page.more) break;
+        if (ops.length === 0) throw new Error('sync hub top-of-mind catch-up: empty page with more=true');
+        since = ops[ops.length - 1].seq;
+      }
+      this.apply.markTopOfMindCatchUp();
+      logger.info('SYNC_CLIENT', 'Fetched the top-of-mind rows the sync hub held back from this computer', { pages, applied });
+    } catch (error) {
+      try {
+        logger.warn('SYNC_CLIENT', 'Top-of-mind catch-up failed; the next start retries', { pages, applied },
+          error instanceof Error ? error : new Error(String(error)));
+      } catch { /* never propagate */ }
     }
   }
 
@@ -800,6 +1063,7 @@ export class SyncClient {
       'X-User-Id': this.userId,
       'X-Device-Id': this.deviceId,
       ...(this.deviceName ? { 'X-Device-Name': this.deviceName } : {}),
+      [SYNC_CAPABILITIES_HEADER]: SYNC_CAPABILITIES,
     };
   }
 
@@ -863,14 +1127,15 @@ export class SyncClient {
   private async fetchRealtimeGrant(): Promise<RealtimeGrant> {
     const res = await this.fetchImpl(`${this.hubUrl}/v1/sync/realtime-token`, {
       method: 'POST',
+      redirect: 'error',
       headers: this.hubHeaders(),
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
     if (!res.ok) {
-      const body = (await res.text().catch(() => '')).slice(0, 200);
-      throw new RealtimeTokenError(res.status, `sync realtime-token ${res.status}: ${body}`);
+      const body = await readSyncErrorBody(res).catch(() => '');
+      throw new RealtimeTokenError(res.status, 'sync realtime-token', body);
     }
-    const json = await res.json() as Record<string, unknown> | null;
+    const json = await readSyncJson<Record<string, unknown> | null>(res);
     const accessToken = json?.access_token;
     const expiresAt = json?.expires_at;
     const realtimeUrl = json?.realtime_url;
@@ -879,7 +1144,7 @@ export class SyncClient {
     if (
       typeof accessToken !== 'string' || accessToken === ''
       || typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)
-      || typeof realtimeUrl !== 'string' || !/^wss?:\/\//i.test(realtimeUrl)
+      || typeof realtimeUrl !== 'string' || !isAcceptableRealtimeUrl(realtimeUrl)
       || typeof apikey !== 'string' || apikey === ''
       || typeof topic !== 'string' || topic === ''
     ) {
@@ -911,7 +1176,8 @@ export class SyncClient {
       this.scheduleReconnect(this.realtimeUnavailableRetryMs);
       return;
     }
-    if (status === 401 || status === 403) {
+    if (error instanceof RealtimeTokenError && error.authFailure) {
+      this.lastPullError = error.authFailure.message;
       this.enterAuthPause(err);
       return;
     }
@@ -1251,6 +1517,8 @@ export class SyncClient {
    */
   private recordFailure(error: unknown): void {
     const err = error instanceof Error ? error : new Error(String(error));
+    this.httpCaughtUp = false;
+    this.lastPullError = friendlySyncError(err.message).split(this.token || '\0').join('[REDACTED]');
     let cursor: string | null = null;
     try {
       cursor = this.apply.getCursor();
@@ -1261,7 +1529,8 @@ export class SyncClient {
       this.failCursor = cursor;
       this.failStreak = 1;
     }
-    if (/^sync hub pull 40[13]:/.test(err.message)) {
+    if (error instanceof SyncRequestError && error.authFailure) {
+      this.lastPullError = error.authFailure.message;
       this.enterAuthPause(err);
       return;
     }

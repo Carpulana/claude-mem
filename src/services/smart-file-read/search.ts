@@ -1,18 +1,19 @@
 
-import { readFile, readdir, stat } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { basename, extname, join, relative } from "node:path";
-import { parseFilesBatch, formatFoldedView, qualifySymbolName, matchScore, type FoldedFile } from "./parser.js";
+import { parseFilesBatch, formatFoldedView, qualifySymbolName, matchScore, docCommentSummary, type FoldedFile } from "./parser.js";
+import { detectLanguage } from "./language-map.js";
 import { logger } from "../../utils/logger.js";
 
 const CODE_EXTENSIONS = new Set([
   ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
-  ".py", ".pyw",
+  ".py", ".pyw", ".pyi",
   ".go",
   ".rs",
   ".rb",
   ".java",
   ".cs",
-  ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh",
+  ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".hxx",
   ".swift",
   ".kt", ".kts",
   ".php",
@@ -26,6 +27,7 @@ const CODE_EXTENSIONS = new Set([
   ".toml",
   ".yml", ".yaml",
   ".sql",
+  ".pas", ".dpr", ".dpk", ".lpr", ".pp",
   ".md", ".mdx",
 ]);
 
@@ -37,6 +39,9 @@ const IGNORE_DIRS = new Set([
 ]);
 
 const MAX_FILE_SIZE = 512 * 1024; 
+
+// Languages whose source spells an owner with `::` (`Store::reset`).
+const SCOPE_SEPARATOR_LANGUAGES = new Set(["cpp", "rust", "php"]);
 
 export interface SearchResult {
   foldedFiles: FoldedFile[];
@@ -96,15 +101,30 @@ async function* walkDir(dir: string, rootDir: string, maxDepth: number = 20): As
 
 async function safeReadFile(filePath: string): Promise<string | null> {
   try {
-    const stats = await stat(filePath);
-    if (stats.size > MAX_FILE_SIZE) return null;
-    if (stats.size === 0) return null;
+    const file = await open(filePath, "r");
+    try {
+      const stats = await file.stat();
+      if (!stats.isFile() || stats.size > MAX_FILE_SIZE || stats.size === 0) return null;
 
-    const content = await readFile(filePath, "utf-8");
-
-    if (content.slice(0, 1000).includes("\0")) return null;
-
-    return content;
+      // Metadata is only an early rejection: generated sources can grow while
+      // being searched. Read at most one byte over the limit from this same
+      // handle, then decode once so UTF-8 split across reads remains intact.
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      while (bytes <= MAX_FILE_SIZE) {
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_FILE_SIZE + 1 - bytes));
+        const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) break;
+        bytes += bytesRead;
+        if (bytes > MAX_FILE_SIZE) return null;
+        chunks.push(chunk.subarray(0, bytesRead));
+      }
+      const content = Buffer.concat(chunks, bytes).toString("utf8");
+      if (content.slice(0, 1000).includes("\0")) return null;
+      return content;
+    } finally {
+      await file.close();
+    }
   } catch (error) {
     logger.debug('WORKER', `safeReadFile: failed to read ${filePath}`, undefined, error instanceof Error ? error : undefined);
     return null;
@@ -118,31 +138,77 @@ export async function searchCodebase(
     maxResults?: number;
     includeImports?: boolean;
     filePattern?: string;
+    /**
+     * Skip tree-sitter symbol extraction entirely (#4758). With a
+     * present-but-unloadable CLI, spawning it stalls on grammar build/query
+     * timeouts while the file-path matches below need no parsing at all, so
+     * checking loadability first and passing this flag keeps a broken install
+     * from delaying results that were always available. Symbol results and
+     * folded views stay empty; path matching is unchanged.
+     */
+    skipSymbolExtraction?: boolean;
   } = {}
 ): Promise<SearchResult> {
   const maxResults = options.maxResults || 20;
   const queryLower = query.toLowerCase();
   const queryParts = queryLower.split(/[\s_\-./]+/).filter(p => p.length > 0);
 
-  const filesToParse: Array<{ absolutePath: string; relativePath: string; content: string }> = [];
+  // Scope resolution names the same owners that symbol names expose with dots.
+  // Tokenize it for symbol scoring, leaving literal path and signature searches
+  // unchanged.
+  const scopedQueryParts = queryParts.flatMap(part => part.split("::")).filter(Boolean);
+  const symbolPartsFor = (language: string | undefined): string[] =>
+    language && SCOPE_SEPARATOR_LANGUAGES.has(language) ? scopedQueryParts : queryParts;
 
+  // Retain paths for the whole walk, but keep only one bounded batch of source
+  // text. Language groups preserve the native parser's existing tie order.
+  const pathsByLanguage = new Map<string, string[]>();
+  const pattern = options.filePattern?.toLowerCase();
+  const portablePattern = pattern?.replaceAll("\\", "/") ?? "";
   for await (const filePath of walkDir(rootDir, rootDir, 20)) {
-    if (options.filePattern) {
-      const relPath = relative(rootDir, filePath);
-      if (!relPath.toLowerCase().includes(options.filePattern.toLowerCase())) continue;
-    }
-
-    const content = await safeReadFile(filePath);
-    if (!content) continue;
-
-    filesToParse.push({
-      absolutePath: filePath,
-      relativePath: relative(rootDir, filePath),
-      content,
-    });
+    const relPath = relative(rootDir, filePath);
+    if (pattern && !relPath.toLowerCase().includes(pattern)
+      && !relPath.toLowerCase().replaceAll("\\", "/").includes(portablePattern)) continue;
+    const group = options.skipSymbolExtraction ? "" : detectLanguage(relPath);
+    if (!pathsByLanguage.has(group)) pathsByLanguage.set(group, []);
+    pathsByLanguage.get(group)!.push(filePath);
   }
 
-  const parsedFiles = parseFilesBatch(filesToParse);
+  const parsedFiles = new Map<string, FoldedFile>();
+  const batch: Parameters<typeof parseFilesBatch>[0] = [];
+  // Memory bound: at most this much source text is held while the native
+  // parser runs, so memory no longer grows with repository size. Main kept
+  // every file until one parse returned; a 48 MiB heap scanning 256 files
+  // (~91 MB of text) aborted (measured in #5534). A larger batch only saves
+  // tree-sitter CLI spawns (one per language per batch), never results.
+  const nativeParseBatchSourceBytes = 8 * 1024 * 1024;
+  let batchBytes = 0;
+  const flush = () => {
+    if (batch.length === 0) return;
+    for (const [path, file] of parseFilesBatch(batch)) parsedFiles.set(path, file);
+    batch.length = 0;
+    batchBytes = 0;
+  };
+
+  for (const paths of pathsByLanguage.values()) {
+    for (const absolutePath of paths) {
+      const content = await safeReadFile(absolutePath);
+      if (!content) continue;
+      const relativePath = relative(rootDir, absolutePath);
+      if (options.skipSymbolExtraction) {
+        parsedFiles.set(relativePath, {
+          filePath: relativePath, language: detectLanguage(relativePath), symbols: [], imports: [],
+          totalLines: content.split("\n").length, foldedTokenEstimate: 0,
+        });
+      } else {
+        const bytes = Buffer.byteLength(content);
+        if (batchBytes + bytes > nativeParseBatchSourceBytes) flush();
+        batch.push({ absolutePath, relativePath, content });
+        batchBytes += bytes;
+      }
+    }
+    flush();
+  }
 
   const foldedFiles: FoldedFile[] = [];
   const matchingSymbols: SymbolMatch[] = [];
@@ -155,6 +221,7 @@ export async function searchCodebase(
     const pathMatch = matchScore(relPath.toLowerCase(), queryParts);
     let fileHasMatch = pathMatch > 0;
     const fileSymbolMatches: SymbolMatch[] = [];
+    const symbolQueryParts = symbolPartsFor(parsed.language);
 
     const checkSymbols = (symbols: typeof parsed.symbols, parent?: string) => {
       for (const sym of symbols) {
@@ -185,7 +252,7 @@ export async function searchCodebase(
         const ownNameScore = rubyQualifiedQuery
           ? (sym.kind === 'method' ? qualifiedRubyScore
             : matchScore(qualifiedName.toLowerCase(), [queryLower]))
-          : matchScore(sym.name.toLowerCase(), queryParts);
+          : matchScore(sym.name.toLowerCase(), symbolQueryParts);
         const nameScore = parsed.language === "go" && sym.kind === "method"
           ? scoreGoMethodName(qualifiedName.toLowerCase(), queryLower, queryParts)
           : ownNameScore || (qualifiedName.toLowerCase() === queryLower ? 10 : 0);
@@ -240,7 +307,8 @@ export async function searchCodebase(
 
   // Computed relevance first. Equal relevance falls back to the qualified
   // identity, so `Beta.run` keeps Beta's method ahead of `Alpha.run`.
-  const qualifiedRank = (symbol: SymbolMatch): number => matchScore(symbol.symbolName.toLowerCase(), queryParts);
+  const qualifiedRank = (symbol: SymbolMatch): number => matchScore(symbol.symbolName.toLowerCase(),
+    symbolPartsFor(parsedFiles.get(symbol.filePath)?.language));
   matchingSymbols.sort((a, b) => (symbolScores.get(b)! - symbolScores.get(a)!) || (qualifiedRank(b) - qualifiedRank(a)));
 
   const trimmedSymbols = matchingSymbols.slice(0, maxResults);
@@ -274,7 +342,7 @@ export async function searchCodebase(
     foldedFiles: trimmedFiles,
     matchingSymbols: trimmedSymbols,
     matchingFiles,
-    totalFilesScanned: filesToParse.length,
+    totalFilesScanned: parsedFiles.size,
     totalSymbolsFound,
     tokenEstimate,
   };
@@ -325,11 +393,9 @@ export function formatSearchResults(result: SearchResult, query: string): string
   for (const match of result.matchingSymbols) {
     parts.push(`  ${match.kind} ${match.symbolName} (${match.filePath}:${match.lineStart + 1})`);
     parts.push(`    ${match.signature}`);
-    if (match.jsdoc) {
-      const firstLine = match.jsdoc.split("\n").find(l => l.replace(/^[\s*/]+/, "").trim().length > 0);
-      if (firstLine) {
-        parts.push(`    💬 ${firstLine.replace(/^[\s*/]+/, "").trim()}`);
-      }
+    const summary = match.jsdoc && docCommentSummary(match.jsdoc);
+    if (summary) {
+      parts.push(`    💬 ${summary}`);
     }
     parts.push("");
   }

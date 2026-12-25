@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import type { Request, Response } from 'express';
 import { SessionStore } from '../../../../src/services/sqlite/SessionStore.js';
+import { listDocumentsMissingVectors } from '../../../../src/services/sqlite/search-vectors.js';
 import { DataRoutes } from '../../../../src/services/worker/http/routes/DataRoutes.js';
 
 function capturePostChain(routes: DataRoutes, targetPath: string): (req: Request, res: Response) => void {
@@ -37,7 +38,7 @@ function capturePostChain(routes: DataRoutes, targetPath: string): (req: Request
 function makeRoutes(store: SessionStore): DataRoutes {
   return new DataRoutes(
     {} as any,
-    { getSessionStore: () => store, getChromaSync: () => null } as any,
+    { getSessionStore: () => store } as any,
     {} as any,
     {} as any,
     {} as any,
@@ -54,6 +55,46 @@ describe('DataRoutes import with array-valued fields (cloud shape)', () => {
 
   afterEach(() => {
     store.close();
+  });
+
+  it('indexes accepted legacy plain-string facts saved through the import route', async () => {
+    const handler = capturePostChain(makeRoutes(store), '/api/import');
+    const session = store.createSDKSession('legacy-content', 'legacy-project', 'prompt');
+    store.ensureMemorySessionIdRegistered(session, 'legacy-memory');
+    const json = mock(() => {});
+    handler({
+      path: '/api/import', query: {}, body: { observations: [{
+        memory_session_id: 'legacy-memory', project: 'legacy-project', text: null,
+        type: 'discovery', title: 'Legacy list fixture', subtitle: null,
+        facts: 'Legacy fact survives', concepts: JSON.stringify('legacy-concept'),
+        narrative: null, files_read: '[]', files_modified: '[]',
+        prompt_number: 1, discovery_tokens: 0,
+        created_at: new Date(100).toISOString(), created_at_epoch: 100,
+      }] },
+    } as any, { json, status: mock(() => ({ json })), headersSent: false } as any);
+    await Promise.resolve();
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({
+      stats: expect.objectContaining({ observationsImported: 1 }),
+    }));
+    expect(listDocumentsMissingVectors(store.db, 'test-model', 10).map(row => row.text))
+      .toEqual(['Legacy list fixture\nLegacy fact survives']);
+  });
+
+  it.each([[123, '123'], [true, '1'], [0, '0'], [false, '0']])('indexes accepted scalar facts saved as SQLite text: %s', async (value, saved) => {
+    const handler = capturePostChain(makeRoutes(store), '/api/import');
+    const session = store.createSDKSession('scalar-content', 'scalar-project', 'prompt');
+    store.ensureMemorySessionIdRegistered(session, 'scalar-memory');
+    const json = mock(() => {});
+    handler({ path: '/api/import', query: {}, body: { observations: [{
+      memory_session_id: 'scalar-memory', project: 'scalar-project', text: null,
+      type: 'discovery', title: 'Scalar list fixture', subtitle: null,
+      facts: value, concepts: value, narrative: null,
+      files_read: '[]', files_modified: '[]', prompt_number: 1,
+      discovery_tokens: 0, created_at: new Date(100).toISOString(), created_at_epoch: 100,
+    }] } } as any, { json, status: mock(() => ({ json })), headersSent: false } as any);
+    await Promise.resolve();
+    expect(listDocumentsMissingVectors(store.db, 'test-model', 10).map(row => row.text))
+      .toEqual([`Scalar list fixture\n${saved}`]);
   });
 
   it('imports observations whose facts/concepts/file lists arrive as real arrays', () => {

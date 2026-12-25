@@ -1,7 +1,6 @@
 import express, { Request, Response } from 'express';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
-import '../../../sqlite/manual-session.js';
 import {
   ingestMemorySource,
   claudeProjectsDir,
@@ -10,8 +9,9 @@ import {
   type MemoryIngestReport,
   type MemoryObservationToStore,
 } from '../../../memory/ingest.js';
-import { computeObservationContentHash } from '../../../sqlite/observations/store.js';
+import { computeObservationContentHash, computeLegacyObservationContentHash, computeObservationDetailsHash, type ObservationDetails } from '../../../sqlite/observations/store.js';
 import { logger } from '../../../../utils/logger.js';
+import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 
 /**
  * Auto-memory ingest route. Stores Claude Code memory files DIRECTLY as
@@ -33,7 +33,6 @@ export class MemoryIngestRoutes extends BaseRouteHandler {
   /** Build the store deps: a mechanical store-direct per observation with dedup. */
   private buildDeps(): MemoryIngestDeps {
     const sessionStore = this.dbManager.getSessionStore();
-    const chromaSync = this.dbManager.getChromaSync();
 
     return {
       storeMemoryObservation: async (obs: MemoryObservationToStore) => {
@@ -50,34 +49,38 @@ export class MemoryIngestRoutes extends BaseRouteHandler {
           metadata: JSON.stringify(obs.metadata),
         };
 
-        // Re-running an import must not touch rows it already stored: an exact
-        // content_hash match is reported as deduped without calling the store
-        // (whose Tier-0 merge would count it as a repeat).
+        // Exact replays bypass the mutating store/index path. Match the same
+        // structured content as storage, including retained details variants.
         const contentHash = computeObservationContentHash(memorySessionId, observation.title, observation.narrative);
-        const existing = sessionStore.db
-          .prepare('SELECT id FROM observations WHERE memory_session_id = ? AND content_hash = ? LIMIT 1')
-          .get(memorySessionId, contentHash) as { id: number } | undefined;
+        const legacyHash = computeLegacyObservationContentHash(memorySessionId, observation.title, observation.narrative);
+        const detailsHash = computeObservationDetailsHash(contentHash, observation);
+        const legacyDetailsHash = computeObservationDetailsHash(legacyHash, observation);
+        // Title and narrative are pinned in SQL because a legacy hash of a
+        // null-containing tuple is ambiguous; with them fixed, comparing the
+        // details hash against contentHash checks type/subtitle/facts/concepts.
+        const existing = (sessionStore.db
+          .prepare(`SELECT id, type, subtitle, facts, concepts FROM observations
+            WHERE memory_session_id = ? AND content_hash IN (?, ?, ?, ?)
+              AND title IS ? AND COALESCE(narrative, '') = ?
+            ORDER BY content_hash IN (?, ?) DESC`)
+          .all(memorySessionId, contentHash, detailsHash, legacyHash, legacyDetailsHash,
+            observation.title, observation.narrative ?? '', detailsHash, legacyDetailsHash) as Array<ObservationDetails & { id: number }>)
+          .find(row => computeObservationDetailsHash(contentHash, row) === detailsHash);
         if (existing) return { id: existing.id, deduped: true };
 
-        // Backdate to the file mtime via overrideTimestampEpoch.
+        // Backdate to the file mtime. Native notes are already distilled:
+        // preserve changed prose under a stable title instead of treating it
+        // as a repeated generated finding. Exact content replays still skip above.
         const result = sessionStore.storeObservation(
           memorySessionId,
           obs.project,
           observation,
           0,
           0,
-          obs.createdAtEpoch
+          obs.createdAtEpoch,
+          undefined,
+          { skipTitleDedup: true }
         );
-
-        // A Tier-0 merge re-confirmed an existing row whose vector already
-        // matches its stored text; re-syncing would overwrite it (as /api/memory/save).
-        if (chromaSync && !result.mergedIntoExisting) {
-          chromaSync
-            .syncObservation(result.id, memorySessionId, obs.project, observation, 0, result.createdAtEpoch)
-            .catch((err: unknown) => {
-              logger.error('CHROMA', 'memory-ingest Chroma sync failed', { id: result.id }, err as Error);
-            });
-        }
 
         return { id: result.id, deduped: result.mergedIntoExisting };
       },
@@ -85,6 +88,13 @@ export class MemoryIngestRoutes extends BaseRouteHandler {
   }
 
   private async handleIngest(req: Request, res: Response): Promise<void> {
+    // A full-tree ingest stores observations, so other
+    // localhost pages may not trigger it — same policy as /api/memory/save.
+    // Origin-less clients (the npx CLI, curl) keep the loopback-trust model.
+    if (isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: 'Memory ingests from a different localhost origin are not allowed' });
+      return;
+    }
     const body = (req.body ?? {}) as { source?: unknown; all?: unknown; requireCwd?: unknown };
     const source = typeof body.source === 'string' ? body.source.trim() : '';
     const all = body.all === true;

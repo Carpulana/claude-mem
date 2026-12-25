@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { UnrecoverableError, type Job } from 'bullmq';
+import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
 import { logger } from '../../utils/logger.js';
 import { PostgresAgentEventsRepository } from '../../storage/postgres/agent-events.js';
 import type { PostgresAgentEvent } from '../../storage/postgres/agent-events.js';
@@ -15,7 +15,7 @@ import {
   ServerGenerationJobPayloadValidationError,
   type ServerGenerationJobPayload,
 } from '../jobs/types.js';
-import { SERVER_MAX_PAID_SENDS_PER_JOB, ServerClassifiedProviderError, serverPaidSendOutcomeOf } from './providers/shared/error-classification.js';
+import { SERVER_MAX_PAID_SENDS_PER_JOB, SERVER_MAX_RETRY_AFTER_MS, ServerClassifiedProviderError, serverPaidSendOutcomeOf } from './providers/shared/error-classification.js';
 import type { ServerGenerationProvider, ServerGenerationResult } from './providers/shared/types.js';
 import {
   markGenerationFailed,
@@ -28,12 +28,16 @@ import { PostgresServerSessionsRepository } from '../../storage/postgres/server-
 // Phase 11 — sentinel exception class so the worker can distinguish
 // scope-violation/revoked-key failures from generic processor errors and
 // audit them under the right action. Marked non-retryable: an attacker who
-// tampered with a payload should never be retried into the queue.
-export class ServerGenerationScopeViolationError extends Error {
+// tampered with a payload should never be retried into the queue. BullMQ only
+// skips the remaining attempts for an UnrecoverableError, so a plain Error
+// here was delivered again and audited once per attempt.
+export class ServerGenerationScopeViolationError extends UnrecoverableError {
   readonly reason: 'scope_mismatch' | 'revoked_key';
   constructor(reason: 'scope_mismatch' | 'revoked_key', message: string) {
     super(message);
     this.reason = reason;
+    // BullMQ matches on the name as well; see the terminal outcome error below.
+    this.name = 'UnrecoverableError';
   }
 }
 
@@ -85,7 +89,7 @@ export interface ProviderObservationGeneratorOptions {
 // generation lane (concurrency 1) indefinitely. Well above the ~325s longest
 // job observed in production. A timeout is rethrown as a transient
 // ServerClassifiedProviderError so it takes the normal retry path.
-const DEFAULT_PROVIDER_GENERATE_TIMEOUT_MS = 600_000;
+export const DEFAULT_PROVIDER_GENERATE_TIMEOUT_MS = 600_000;
 
 
 // The session event query (`listSessionEvents`, head + tail) caps the event
@@ -167,7 +171,10 @@ export class ProviderObservationGenerator {
    */
   async process(
     job: Job<ServerGenerationJobPayload>,
-  ): Promise<{ jobId: string; status: 'completed'; observationCount: number }> {
+    // The BullMQ worker's lock token for this delivery, which moving the job
+    // to delayed needs.
+    token?: string,
+  ): Promise<{ jobId: string; status: 'completed' | 'superseded'; observationCount: number }> {
     const correlationId = `bullmq:${job.id ?? '?'}`;
     // Phase 12 — pivot id captured up front so every log line in this
     // dispatch carries the same identifier whether or not we manage to
@@ -312,14 +319,28 @@ export class ProviderObservationGenerator {
             resent: retryable,
           });
         }
-        await markGenerationFailed({
+        const movedTo = await markGenerationFailed({
           pool: this.options.pool,
           job: fresh,
+          expectedAttempt: fresh,
           reason: error instanceof Error ? error.message : String(error),
           classification: classified?.kind ?? 'unknown',
           retryable,
           ...(this.options.workerId !== undefined ? { workerId: this.options.workerId } : {}),
         });
+        // BullMQ redelivers a job that throws while it has attempts left. Once
+        // the row is `failed` that delivery finds it terminal in lockOutbox and
+        // returns normally, so BullMQ records the failed job as completed.
+        if (movedTo === 'failed') job.discard();
+        // A rate limit can say when the provider takes requests again. The
+        // queue's own backoff (5s, then 10s) does not read that, so a wait
+        // longer than 15s spent every attempt inside the window. Delay the
+        // job by the wait asked for; DelayedError tells BullMQ it was moved.
+        if (movedTo === 'queued' && classified?.retryAfterMs !== undefined) {
+          const delayMs = Math.min(classified.retryAfterMs, SERVER_MAX_RETRY_AFTER_MS);
+          await job.moveToDelayed(Date.now() + delayMs, token);
+          throw new DelayedError(`${classified.message}; retrying in ${delayMs}ms`);
+        }
       }
       throw error;
     }
@@ -334,7 +355,7 @@ export class ProviderObservationGenerator {
     fresh: PostgresObservationGenerationJob,
     correlationId: string,
     payloadRequestId: string | null,
-  ): Promise<{ jobId: string; status: 'completed'; observationCount: number }> {
+  ): Promise<{ jobId: string; status: 'completed' | 'superseded'; observationCount: number }> {
     const events = await this.loadEvents(fresh, payload);
     const project = await this.loadProject(fresh);
 
@@ -390,6 +411,7 @@ export class ProviderObservationGenerator {
       await markGenerationFailed({
         pool: this.options.pool,
         job: fresh,
+        expectedAttempt: fresh,
         reason: outcome.reason,
         classification: outcome.kind,
         retryable: false,
@@ -401,6 +423,10 @@ export class ProviderObservationGenerator {
           ? `generation empty response: ${outcome.reason}`
           : `generation parse error: ${outcome.reason}`,
       );
+    }
+
+    if (outcome.kind === 'superseded') {
+      return { jobId: outcome.jobId, status: 'superseded', observationCount: 0 };
     }
 
     logger.info('SYSTEM', 'generation completed', {
@@ -622,8 +648,8 @@ export class ProviderObservationGenerator {
       // workers to issue the (paid, rate-limited) external provider call,
       // and the persistence-level terminal-status guard only collapses the
       // duplicate after the call has already happened. Skip instead. If the
-      // first worker truly died, `reconcileOnStartup` (and the next BullMQ
-      // retry) will resurrect the row.
+      // first worker truly died, the stale-lock sweep
+      // (reclaimStaleProcessingJobs) returns the row to the queue.
       logger.info('SYSTEM', 'generation job already in processing; skipping duplicate worker run', {
         jobId: current.id,
         lockedBy: current.lockedBy,

@@ -7,6 +7,7 @@ import { captureCliEvent } from './telemetry/cli-telemetry.js';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
 import {
   cleanStalePidFile,
+  getLastWorkerDaemonLaunchError,
   getPlatformTimeout,
   probeWorkerBootFailure,
   readPidFile,
@@ -23,8 +24,9 @@ import {
 import { UNBINDABLE_PORT_REMEDIATION } from '../shared/connection-errors.js';
 import { acquireSpawnLock, releaseSpawnLock } from '../shared/worker-spawn-gate.js';
 import { isPidAlive } from '../supervisor/process-registry.js';
-import { reclaimGhostListeningPort } from '../shared/port-reclaim.js';
+import { reclaimUnresponsiveWorkerPort } from '../shared/port-reclaim.js';
 import { isWorkerAutostartDisabled } from '../shared/worker-autostart.js';
+import { InvalidWorkerUrlError, normalizeWorkerBaseUrl } from '../shared/worker-url.js';
 
 /**
  * Windows spawn cooldown, keyed to evidence rather than time (plan-15 step 7,
@@ -92,35 +94,50 @@ function clearWorkerSpawnAttempted(): void {
   }
 }
 
+type WorkerBootFailureCategory = 'boot_crash' | 'unreachable_after_boot' | 'port_unbindable' | 'launch_failed';
+
+const DEAD_AFTER_BOOT_TEXT = {
+  headline: (port: number) => `worker is dead and unreachable on port ${port} after boot — issue #3557`,
+  failureLabel: 'boot failure (reproduced)',
+};
+const BOOT_FAILURE_DIAGNOSTIC_TEXT: Record<WorkerBootFailureCategory, { headline: (port: number) => string; failureLabel: string }> = {
+  boot_crash: DEAD_AFTER_BOOT_TEXT,
+  unreachable_after_boot: DEAD_AFTER_BOOT_TEXT,
+  port_unbindable: {
+    headline: (port) => `worker port ${port} cannot be bound, so no worker was spawned`,
+    failureLabel: 'bind failure',
+  },
+  launch_failed: {
+    headline: (port) => `the worker daemon for port ${port} could not be launched`,
+    failureLabel: 'launch failure',
+  },
+};
+
 /**
  * A worker we spawned is dead and not serving after boot (#3557). This covers
  * both a worker that never bound the port and one that bound, then crashed —
  * this path cannot tell them apart, so the diagnosis stays neutral rather than
- * claiming "never bound". Drop the durable markers so the next session start
- * can tell the user, and emit the telemetry event that closes the measurement
- * hole — every other boot dies silently today. Best-effort: capture must never
- * break because a marker or an event could not be written.
+ * claiming "never bound". Append the diagnostic to logs/runner-errors.log and
+ * emit the telemetry event that closes the measurement hole — every other boot
+ * dies silently today. Best-effort: capture must never break because the log
+ * line or the event could not be written.
  *
  * `bootFailure` is probeWorkerBootFailure's reproduction of the crash, when it
- * got one; it goes into the local marker only (telemetry stays a closed enum).
+ * got one; it goes into the local log only (telemetry stays a closed enum).
  */
 async function recordWorkerBootFailure(
   port: number,
   spawnedPid: number | undefined,
   bootFailure: string | undefined,
-  category: 'boot_crash' | 'unreachable_after_boot' | 'port_unbindable' = bootFailure ? 'boot_crash' : 'unreachable_after_boot',
+  category: WorkerBootFailureCategory = bootFailure ? 'boot_crash' : 'unreachable_after_boot',
 ): Promise<void> {
-  const unbindable = category === 'port_unbindable';
+  const { headline, failureLabel } = BOOT_FAILURE_DIAGNOSTIC_TEXT[category];
   const diagnostic = [
-    unbindable
-      ? `[worker-spawner] worker port ${port} cannot be bound, so no worker was spawned`
-      : `[worker-spawner] worker is dead and unreachable on port ${port} after boot — issue #3557`,
+    `[worker-spawner] ${headline(port)}`,
     `  spawned pid: ${spawnedPid ?? 'n/a'}`,
     `  platform: ${process.platform}`,
     `  timestamp: ${new Date().toISOString()}`,
-    ...(bootFailure
-      ? [unbindable ? '  bind failure:' : '  boot failure (reproduced):', ...bootFailure.split('\n').map((line) => `    ${line}`)]
-      : []),
+    ...(bootFailure ? [`  ${failureLabel}:`, ...bootFailure.split('\n').map((line) => `    ${line}`)] : []),
   ].join('\n');
 
   try {
@@ -128,10 +145,8 @@ async function recordWorkerBootFailure(
     const logsDir = path.join(dataDir, 'logs');
     mkdirSync(logsDir, { recursive: true });
     appendFileSync(path.join(logsDir, 'runner-errors.log'), diagnostic + '\n\n');
-    mkdirSync(dataDir, { recursive: true });
-    writeFileSync(path.join(dataDir, 'CAPTURE_BROKEN'), diagnostic + '\n');
   } catch (error) {
-    logger.warn('SYSTEM', 'Failed to persist worker boot-failure marker', {},
+    logger.warn('SYSTEM', 'Failed to persist worker boot-failure diagnostic', {},
       error instanceof Error ? error : new Error(String(error)));
   }
 
@@ -183,10 +198,25 @@ export async function ensureWorkerStarted(
   // on it, but never launch, kill or reclaim anything (and leave its PID file
   // alone). Read fresh: this runs in long-lived processes (the MCP server).
   const settingsPath = path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
-  if (isWorkerAutostartDisabled(SettingsDefaultsManager.loadFromFile(settingsPath))) {
-    if (await waitForHealth(port, 1000)) {
-      const ready = await waitForReadiness(port, getPlatformTimeout(HOOK_TIMEOUTS.READINESS_WAIT));
+  const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+  if (isWorkerAutostartDisabled(settings)) {
+    let explicitWorkerOrigin: string | undefined;
+    try {
+      explicitWorkerOrigin = normalizeWorkerBaseUrl(settings.CLAUDE_MEM_WORKER_URL) || undefined;
+    } catch (error: unknown) {
+      if (!(error instanceof InvalidWorkerUrlError)) throw error;
+      logger.error('SYSTEM', 'Invalid worker URL; not probing or launching a worker', {}, error);
+      lastWorkerBootFailure = error.message;
+      return 'dead';
+    }
+    if (await waitForHealth(port, 1000, explicitWorkerOrigin)) {
+      const ready = await waitForReadiness(port, getPlatformTimeout(HOOK_TIMEOUTS.READINESS_WAIT), explicitWorkerOrigin);
       return ready ? 'ready' : 'warming';
+    }
+    if (explicitWorkerOrigin) {
+      logger.info('SYSTEM', 'No worker answered at CLAUDE_MEM_WORKER_URL — not launching one');
+      lastWorkerBootFailure = `no worker answered at ${explicitWorkerOrigin}`;
+      return 'dead';
     }
     logger.info('SYSTEM', 'CLAUDE_MEM_WORKER_AUTOSTART=false and no worker is running — not launching one');
     return 'dead';
@@ -259,22 +289,15 @@ export async function ensureWorkerStarted(
       logger.info('SYSTEM', 'Worker is now healthy');
       return ready ? 'ready' : 'warming';
     }
-    // The port is bound but nothing answers health. Two cases the reclaim
-    // handles: (1) a wedged worker WE own that stopped answering /health but
-    // still holds the port (#4127), and (2) a dead worker whose chroma sidecar
-    // chain holds the inherited listening socket — a ghost listener under a
-    // dead PID (plan-15 #3603). Without a reclaim the launcher returns 'dead'
-    // forever and the port stays blocked until a human intervenes. A live
-    // FOREIGN owner (a process our PID file does not claim) keeps the old
-    // 'dead' behavior.
-    const reclaim = await reclaimGhostListeningPort(port);
+    // Reclaim a wedged worker that still owns the port (#4127).
+    const reclaim = await reclaimUnresponsiveWorkerPort(port);
     if (reclaim.reclaimed) {
-      logger.info('SYSTEM', 'Reclaimed the worker port (wedged or dead-owner ghost listener) — proceeding to spawn', {
+      logger.info('SYSTEM', 'Reclaimed the worker port — proceeding to spawn', {
         port,
         killedPids: reclaim.killedPids,
       });
       // The cooldown marker may have been written by the very spawn attempts
-      // this ghost blocked; the reason for those failures is now gone, so a
+      // the wedged worker blocked; the reason for those failures is now gone, so a
       // time-based cooldown would only delay the recovery that just became
       // possible (the plan-15 "cooldowns keyed to evidence, not time" rule).
       clearWorkerSpawnAttempted();
@@ -343,9 +366,11 @@ export async function ensureWorkerStarted(
       spawnedPid = spawnDaemon(workerScriptPath, port);
       if (spawnedPid === undefined) {
         logger.error('SYSTEM', 'Failed to spawn worker daemon');
-        // The launch itself failed (no Bun runtime, Start-Process refused):
-        // as deterministic as a boot crash, so it also starts the cooldown.
-        markWorkerBootCrashed('The worker daemon could not be launched (see the claude-mem log for the spawn error).');
+        // The launch itself failed (no Bun runtime, spawn refused): as
+        // deterministic as a boot crash, so it also starts the cooldown.
+        lastWorkerBootFailure = getLastWorkerDaemonLaunchError();
+        markWorkerBootCrashed(lastWorkerBootFailure ?? 'The worker daemon could not be launched (see the claude-mem log for the spawn error).');
+        await recordWorkerBootFailure(port, undefined, lastWorkerBootFailure, 'launch_failed');
         return 'dead';
       }
     } else {

@@ -1,14 +1,17 @@
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, setSystemTime, spyOn } from 'bun:test';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
   CMEM_FALLBACK_RETRY_MS,
   getSelectedProvider,
   quotaFallbackTarget,
+  quotaServingProvider,
   recordCmemFallbackIfEligible,
   releaseCmemGatewayProbe,
+  resetProviderBySourceWarningForTesting,
+  routeAroundUnservableProvider,
   resetQuotaFallbackStateForTesting,
   selectProviderForGenerator,
   shouldUseCmemFallback,
@@ -27,6 +30,8 @@ import {
   tryAdmitQuotaProbe,
 } from '../../src/shared/quota-cooldown.js';
 import { isCmemGatewayUrl } from '../../src/shared/cmem-gateway.js';
+import { noteCmemCapExhausted } from '../../src/shared/cmem-cap-probe.js';
+import { setClaudeFallbackReadinessForTesting } from '../../src/shared/claude-fallback-readiness.js';
 import { paths } from '../../src/shared/paths.js';
 import { logger } from '../../src/utils/logger.js';
 import {
@@ -48,13 +53,22 @@ const PERSONAL_KEY = 'sk-or-test-key';
  */
 const ENV_KEYS = [
   'CLAUDE_MEM_PROVIDER',
+  'CLAUDE_MEM_PROVIDER_BY_SOURCE',
   'CLAUDE_MEM_OPENROUTER_API_KEY',
   'CLAUDE_MEM_OPENROUTER_BASE_URL',
+  'OPENROUTER_BASE_URL',
   'CLAUDE_MEM_PRO_FALLBACK_AT',
   'CLAUDE_MEM_GEMINI_API_KEY',
   'CMEM_PRO_ORIGIN',
+  'CODEX_HOME',
   'CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER',
   'CLAUDE_MEM_QUOTA_FALLBACK_MODEL',
+  'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
+  'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
+  'CLAUDE_MEM_OPENAI_COMPAT_MODEL',
+  'CLAUDE_MEM_OPENAI_COMPAT_API_KEY',
+  'CLAUDE_MEM_OPENAI_COMPAT_API_KEYS',
+  'CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION',
 ] as const;
 
 describe('provider-dispatch', () => {
@@ -97,6 +111,34 @@ describe('provider-dispatch', () => {
       expect(getSelectedProvider()).toBe('openrouter');
     });
 
+    it('uses the signed-in Codex plan, then the configured backup, and pauses when neither can serve', () => {
+      const codexHome = mkdtempSync(join(tmpdir(), 'codex-cmem-cap-'));
+      const previousReadiness = setClaudeFallbackReadinessForTesting(() => false);
+      try {
+        pinOpenRouterEnv({ CODEX_HOME: codexHome, CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: '' });
+        noteCmemCapExhausted();
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'openrouter', gatewayProbeClaimId: null, capBlocked: true,
+        });
+        setClaudeFallbackReadinessForTesting(() => true);
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'claude', gatewayProbeClaimId: null, fallbackFrom: 'openrouter',
+        });
+        writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({
+          auth_mode: 'chatgpt', tokens: { access_token: 'fixture' },
+        }), { mode: 0o600 });
+        expect(getSelectedProvider('codex')).toBe('codex');
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'codex', gatewayProbeClaimId: null, fallbackFrom: 'openrouter',
+        });
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'off';
+        expect(selectProviderForGenerator('codex').capBlocked).toBe(true);
+      } finally {
+        setClaudeFallbackReadinessForTesting(previousReadiness);
+        rmSync(codexHome, { recursive: true, force: true });
+      }
+    });
+
     it('returns claude when the fallback marker is set on a cmem-gateway config', () => {
       pinOpenRouterEnv({ CLAUDE_MEM_PRO_FALLBACK_AT: new Date().toISOString() });
       expect(getSelectedProvider()).toBe('claude');
@@ -131,6 +173,38 @@ describe('provider-dispatch', () => {
       expect(getSelectedProvider()).toBe('openrouter');
     });
 
+    it('keeps persisted cmem.ai tuple in gatewayFallbackState, routedProviderFor, and selectForPrimary despite OPENROUTER_BASE_URL unless CLAUDE_MEM_OPENROUTER_BASE_URL detaches it', () => {
+      const settingsPath = paths.settings();
+      writeFileSync(settingsPath, JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openrouter',
+        CLAUDE_MEM_OPENROUTER_API_KEY: CMEM_MEMORY_KEY,
+        CLAUDE_MEM_OPENROUTER_BASE_URL: CMEM_GATEWAY_BASE,
+        CLAUDE_MEM_PRO_FALLBACK_AT: new Date().toISOString(),
+      }));
+      const previousReadiness = setClaudeFallbackReadinessForTesting({ ready: true });
+      try {
+        process.env.OPENROUTER_BASE_URL = 'http://127.0.0.1:20128/v1';
+        expect(getSelectedProvider()).toBe('claude');
+        expect(selectProviderForGenerator()).toEqual({ provider: 'claude', gatewayProbeClaimId: null });
+
+        process.env.CLAUDE_MEM_PROVIDER = 'claude';
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'openrouter';
+        recordQuotaExhausted('claude', 'out of quota');
+        expect(quotaServingProvider('claude')).toBeNull();
+        clearQuotaCooldown('claude');
+
+        delete process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER;
+        process.env.CLAUDE_MEM_PROVIDER = 'openrouter';
+        process.env.CLAUDE_MEM_OPENROUTER_BASE_URL = '';
+        process.env.CLAUDE_MEM_OPENROUTER_API_KEY = PERSONAL_KEY;
+        expect(getSelectedProvider()).toBe('openrouter');
+        expect(selectProviderForGenerator()).toEqual({ provider: 'openrouter', gatewayProbeClaimId: null });
+      } finally {
+        setClaudeFallbackReadinessForTesting(previousReadiness);
+        rmSync(settingsPath, { force: true });
+      }
+    });
+
     it('falls through to claude when openrouter is selected but has no key', () => {
       pinOpenRouterEnv({ CLAUDE_MEM_OPENROUTER_API_KEY: '' });
       expect(getSelectedProvider()).toBe('claude');
@@ -141,6 +215,40 @@ describe('provider-dispatch', () => {
       process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
       process.env.CLAUDE_MEM_OPENROUTER_API_KEY = '';
       expect(getSelectedProvider()).toBe('claude');
+    });
+  });
+
+  describe('a session-selected model in provider dispatch', () => {
+    // A bare `custom` endpoint has no default model: only the opted-in session
+    // id can make it a primary. Without one, dispatch must keep falling through
+    // to Claude exactly as before.
+    const pinBareCustomEndpoint = (gate: string) => {
+      resetQuotaCooldownsForTesting();
+      process.env.CLAUDE_MEM_PROVIDER = 'openai-compatible';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = 'custom';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL = 'https://custom.example.com/v1';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fixture-key';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEYS = '';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL = '';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION = gate;
+      process.env.CLAUDE_MEM_OPENROUTER_API_KEY = '';
+      process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
+    };
+
+    it('selects openai-compatible when a session model is threaded and the opt-in is on', () => {
+      pinBareCustomEndpoint('true');
+      expect(getSelectedProvider(undefined, 'session-model')).toBe('openai-compatible');
+      expect(selectProviderForGenerator(undefined, 'session-model').provider).toBe('openai-compatible');
+    });
+
+    it('keeps the strict claude fall-through with no id or with the opt-in off', () => {
+      pinBareCustomEndpoint('true');
+      expect(getSelectedProvider()).toBe('claude');
+      expect(selectProviderForGenerator().provider).toBe('claude');
+
+      pinBareCustomEndpoint('false');
+      expect(getSelectedProvider(undefined, 'session-model')).toBe('claude');
+      expect(selectProviderForGenerator(undefined, 'session-model').provider).toBe('claude');
     });
   });
 
@@ -231,6 +339,173 @@ describe('provider-dispatch', () => {
       expect(Array.from({ length: 3 }, select)).toEqual(
         Array.from({ length: 3 }, () => ({ provider: 'openrouter', gatewayProbeClaimId: null })),
       );
+    });
+  });
+
+  describe('selectProviderForGenerator: per-source provider', () => {
+    const BY_SOURCE = '{"codex":"codex","claude":"claude"}';
+    let warnSpy: ReturnType<typeof spyOn>;
+
+    beforeEach(() => {
+      resetQuotaCooldownsForTesting();
+      resetQuotaFallbackStateForTesting();
+      resetProviderBySourceWarningForTesting();
+      warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
+      process.env.CLAUDE_MEM_OPENROUTER_API_KEY = '';
+      process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
+    });
+
+    afterEach(() => {
+      warnSpy.mockRestore();
+      resetQuotaCooldownsForTesting();
+      resetQuotaFallbackStateForTesting();
+    });
+
+    it('is unchanged when the setting is unset', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      expect(selectProviderForGenerator('codex')).toEqual({ provider: 'claude', gatewayProbeClaimId: null });
+    });
+
+    it('uses the mapped provider for a mapped source, whatever the global one is', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = BY_SOURCE;
+      expect(selectProviderForGenerator('codex').provider).toBe('codex');
+      expect(selectProviderForGenerator('Codex CLI').provider).toBe('codex');
+
+      process.env.CLAUDE_MEM_PROVIDER = 'codex';
+      expect(selectProviderForGenerator('claude').provider).toBe('claude');
+    });
+
+    it('uses the global chain for an unmapped source or no source', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '{"codex":"codex"}';
+      expect(selectProviderForGenerator('cursor').provider).toBe('claude');
+      expect(selectProviderForGenerator().provider).toBe('claude');
+    });
+
+    it('falls through to the global chain when the mapped provider is not configured', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '{"codex":"gemini"}';
+      expect(selectProviderForGenerator('codex').provider).toBe('claude');
+
+      process.env.CLAUDE_MEM_GEMINI_API_KEY = 'gemini-test-key';
+      expect(selectProviderForGenerator('codex').provider).toBe('gemini');
+    });
+
+    it('runs a mapped openrouter through the cmem-gateway fallback', () => {
+      pinOpenRouterEnv({ CLAUDE_MEM_PROVIDER: 'claude' });
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '{"codex":"openrouter"}';
+      expect(selectProviderForGenerator('codex').provider).toBe('openrouter');
+
+      process.env.CLAUDE_MEM_PRO_FALLBACK_AT = new Date().toISOString();
+      expect(selectProviderForGenerator('codex')).toEqual({ provider: 'claude', gatewayProbeClaimId: null });
+      expect(getSelectedProvider('codex')).toBe('claude');
+    });
+
+    it('routes a held mapped provider to the quota fallback, naming it', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = BY_SOURCE;
+      process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'claude';
+      const previous = setClaudeFallbackReadinessForTesting(() => true);
+      try {
+        recordQuotaExhausted('codex', 'Allowance spent');
+        expect(selectProviderForGenerator('codex')).toEqual({ provider: 'claude', gatewayProbeClaimId: null, fallbackFrom: 'codex' });
+        expect(getSelectedProvider('codex')).toBe('claude');
+      } finally {
+        setClaudeFallbackReadinessForTesting(previous);
+      }
+    });
+
+    it('names the serving provider from the held provider own routing', () => {
+      const previous = setClaudeFallbackReadinessForTesting(() => true);
+      try {
+        process.env.CLAUDE_MEM_PROVIDER = 'codex';
+        process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '{"claude":"claude"}';
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'claude';
+        // Claude is a mapped primary and its fallback is itself: nothing else serves.
+        recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day');
+        expect(quotaServingProvider('claude')).toBeNull();
+
+        // The held provider is the global primary: unchanged, the fallback serves.
+        resetQuotaCooldownsForTesting();
+        recordQuotaExhausted('codex', 'Allowance spent');
+        expect(quotaServingProvider('codex')).toBe('claude');
+      } finally {
+        setClaudeFallbackReadinessForTesting(previous);
+      }
+    });
+
+    it('does not say capture continues while a mapped route that counted on the held fallback waits', () => {
+      const previous = setClaudeFallbackReadinessForTesting(() => true);
+      try {
+        process.env.CLAUDE_MEM_PROVIDER = 'gemini';
+        process.env.CLAUDE_MEM_GEMINI_API_KEY = 'gemini-test-key';
+        process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '{"codex":"codex"}';
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'claude';
+
+        // Only the fallback is held: every route still has its own provider.
+        recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day');
+        expect(quotaServingProvider('claude')).toBe('gemini');
+
+        // Codex is held too, so Codex sessions have nothing serving them.
+        recordQuotaExhausted('codex', 'Allowance spent');
+        expect(selectProviderForGenerator('codex').provider).toBe('codex');
+        expect(quotaServingProvider('claude')).toBeNull();
+      } finally {
+        setClaudeFallbackReadinessForTesting(previous);
+      }
+    });
+
+    it('accepts the map as a plain JSON object in settings.json', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      const settingsPath = paths.settings();
+      writeFileSync(settingsPath, JSON.stringify({ CLAUDE_MEM_PROVIDER_BY_SOURCE: { codex: 'codex' } }));
+      try {
+        expect(selectProviderForGenerator('codex').provider).toBe('codex');
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        rmSync(settingsPath, { force: true });
+      }
+    });
+
+    it('ignores empty and colliding source names', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      for (const bad of ['{"":"codex"}', '{"codex":"codex","Codex CLI":"claude"}']) {
+        process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = bad;
+        expect(selectProviderForGenerator('claude').provider).toBe('claude');
+        expect(selectProviderForGenerator('codex').provider).toBe('claude');
+      }
+    });
+
+    it('logs quota-fallback transitions per primary without flapping', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = BY_SOURCE;
+      process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'claude';
+      const previous = setClaudeFallbackReadinessForTesting(() => true);
+      const infoSpy = spyOn(logger, 'info').mockImplementation(() => {});
+      try {
+        recordQuotaExhausted('codex', 'Allowance spent');
+        selectProviderForGenerator('codex');
+        warnSpy.mockClear();
+        selectProviderForGenerator('claude');
+        selectProviderForGenerator('codex');
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        infoSpy.mockRestore();
+        setClaudeFallbackReadinessForTesting(previous);
+      }
+    });
+
+    it('ignores a malformed value without throwing, and warns once', () => {
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      for (const bad of ['{not json', '["codex"]', '{"codex":"nope"}']) {
+        process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = bad;
+        resetProviderBySourceWarningForTesting();
+        warnSpy.mockClear();
+        expect(selectProviderForGenerator('codex').provider).toBe('claude');
+        expect(selectProviderForGenerator('codex').provider).toBe('claude');
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      }
     });
   });
 
@@ -397,6 +672,26 @@ describe('provider-dispatch', () => {
       expect(recordCmemFallbackIfEligible(gatewayError(429, 'rate_limited'), null, settingsPath)).toBe(false);
       expect(recordCmemFallbackIfEligible(gatewayError(503, 'upstream_unavailable'), null, settingsPath)).toBe(false);
     });
+
+    it('keeps a persisted cmem.ai tuple active despite ambient OPENROUTER_BASE_URL unless CLAUDE_MEM_OPENROUTER_BASE_URL detaches it', () => {
+      writeFileSync(settingsPath, JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openrouter',
+        CLAUDE_MEM_OPENROUTER_API_KEY: CMEM_MEMORY_KEY,
+        CLAUDE_MEM_OPENROUTER_BASE_URL: CMEM_GATEWAY_BASE,
+      }));
+      process.env.OPENROUTER_BASE_URL = 'http://127.0.0.1:20128/v1';
+
+      expect(recordCmemFallbackIfEligible(gatewayError(402, 'allowance_exhausted'), null, settingsPath)).toBe(true);
+
+      writeFileSync(settingsPath, JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openrouter',
+        CLAUDE_MEM_OPENROUTER_API_KEY: CMEM_MEMORY_KEY,
+        CLAUDE_MEM_OPENROUTER_BASE_URL: CMEM_GATEWAY_BASE,
+      }));
+      process.env.CLAUDE_MEM_OPENROUTER_BASE_URL = '';
+
+      expect(recordCmemFallbackIfEligible(gatewayError(402, 'allowance_exhausted'), null, settingsPath)).toBe(false);
+    });
   });
   describe('quota fallback dispatch', () => {
     const expired = (): number => Date.now() - QUOTA_EXHAUSTED_RECHECK_COOLDOWN_MS - 1;
@@ -418,9 +713,13 @@ describe('provider-dispatch', () => {
       return lines.filter(message => message.startsWith('Primary '));
     }
 
+    let previousClaudeReadiness: (() => boolean) | null;
+
     beforeEach(() => {
       resetQuotaCooldownsForTesting();
       resetQuotaFallbackStateForTesting();
+      // A Claude login exists, so Claude can take fallback work.
+      previousClaudeReadiness = setClaudeFallbackReadinessForTesting(() => true);
       lines = [];
       spies = [
         spyOn(logger, 'warn').mockImplementation((_component: string, message: string) => { lines.push(message); }),
@@ -429,6 +728,7 @@ describe('provider-dispatch', () => {
     });
 
     afterEach(() => {
+      setClaudeFallbackReadinessForTesting(previousClaudeReadiness);
       spies.forEach(spy => spy.mockRestore());
       resetQuotaCooldownsForTesting();
       resetQuotaFallbackStateForTesting();
@@ -440,19 +740,53 @@ describe('provider-dispatch', () => {
       resetQuotaCooldownsForTesting();
     });
 
-    it('with no fallback configured, every primary is unchanged', () => {
+    it('with the fallback turned off, every primary is unchanged', () => {
       const primaries = [
         ['gemini', { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_GEMINI_API_KEY: 'gemini-test-key', CLAUDE_MEM_OPENROUTER_API_KEY: '' }],
         ['openrouter', { CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_OPENROUTER_API_KEY: PERSONAL_KEY, CLAUDE_MEM_OPENROUTER_BASE_URL: '' }],
         ['claude', { CLAUDE_MEM_PROVIDER: 'claude', CLAUDE_MEM_GEMINI_API_KEY: '', CLAUDE_MEM_OPENROUTER_API_KEY: '' }],
       ] as const;
       for (const [provider, env] of primaries) {
-        Object.assign(process.env, env, { CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: '' });
+        Object.assign(process.env, env, { CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'off' });
         recordQuotaExhausted(provider, 'Allowance spent');
         expect(selectProviderForGenerator()).toEqual({ provider, gatewayProbeClaimId: null });
         expect(getSelectedProvider()).toBe(provider);
       }
       expect(quotaFallbackLines()).toEqual([]);
+    });
+
+    it('uses ChatGPT Codex only while Claude is held and the backup can serve', () => {
+      const codexHome = mkdtempSync(join(tmpdir(), 'codex-fallback-test-'));
+      process.env.CODEX_HOME = codexHome;
+      process.env.CLAUDE_MEM_PROVIDER = 'claude';
+      process.env.CLAUDE_MEM_PROVIDER_BY_SOURCE = '';
+      process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'codex';
+      const authPath = join(codexHome, 'auth.json');
+      try {
+        expect(getSelectedProvider()).toBe('claude');
+        recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day');
+        expect(quotaFallbackTarget('claude')).toBeNull();
+
+        writeFileSync(authPath, JSON.stringify({ auth_mode: 'apikey' }), { mode: 0o600 });
+        expect(quotaFallbackTarget('claude')).toBeNull();
+
+        writeFileSync(authPath, JSON.stringify({ auth_mode: 'chatgpt', tokens: {} }), { mode: 0o600 });
+        expect(selectProviderForGenerator()).toEqual({
+          provider: 'codex', gatewayProbeClaimId: null, fallbackFrom: 'claude',
+        });
+        expect(quotaFallbackTarget('codex')).toBeNull();
+
+        recordQuotaExhausted('codex', 'ChatGPT limit reached');
+        expect(quotaFallbackTarget('claude')).toBeNull();
+        expect(getSelectedProvider()).toBe('claude');
+
+        clearQuotaCooldown('codex');
+        expect(getSelectedProvider()).toBe('codex');
+        clearQuotaCooldown('claude');
+        expect(getSelectedProvider()).toBe('claude');
+      } finally {
+        rmSync(codexHome, { recursive: true, force: true });
+      }
     });
 
     it('routes a holding primary to the fallback, naming what it stands in for', () => {
@@ -618,9 +952,28 @@ describe('provider-dispatch', () => {
       clearQuotaCooldown('gemini');
       selectProviderForGenerator(); // the probe succeeded and cleared the breaker
       expect(quotaFallbackLines()).toEqual([
-        'Primary in quota cooldown; dispatching to fallback',
+        'Primary (Gemini) cannot serve right now; memory runs on the Anthropic plan (Claude), which spends your Anthropic account, until it recovers. To stop this, set CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER=off',
         'Primary quota cooldown elapsed; probing primary',
         'Primary recovered from quota cooldown',
+      ]);
+    });
+
+    it('names the primary and the provider actually used when the backup is not Claude', () => {
+      pinGeminiPrimary('openrouter', { CLAUDE_MEM_OPENROUTER_API_KEY: PERSONAL_KEY, CLAUDE_MEM_OPENROUTER_BASE_URL: '' });
+      recordQuotaExhausted('gemini', 'Daily limit reached');
+      selectProviderForGenerator();
+      expect(quotaFallbackLines()).toEqual([
+        'Primary (Gemini) cannot serve right now; memory runs on OpenRouter until it recovers. To stop this, set CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER=off',
+      ]);
+    });
+
+    it('calls the cmem.ai gateway cmem.ai, and says the default Anthropic backup spends that account', () => {
+      pinOpenRouterEnv(); // the cmem gateway and its memory key
+      process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = ''; // nothing chosen: the default Anthropic plan backup
+      expect(routeAroundUnservableProvider('openrouter', 'Upstream over capacity', 'rate_limit')).toBe('claude');
+      expect(selectProviderForGenerator()).toEqual({ provider: 'claude', gatewayProbeClaimId: null, fallbackFrom: 'openrouter' });
+      expect(quotaFallbackLines()).toEqual([
+        'Primary (cmem.ai) cannot serve right now; memory runs on the Anthropic plan (Claude), which spends your Anthropic account, until it recovers. To stop this, set CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER=off',
       ]);
     });
 
@@ -647,8 +1000,8 @@ describe('provider-dispatch', () => {
       expect(mirrored.servingProvider).toBe('claude');
     });
 
-    it('mirrors no serving provider when no fallback is configured', () => {
-      pinGeminiPrimary('');
+    it('mirrors no serving provider when the fallback is turned off', () => {
+      pinGeminiPrimary('off');
       recordQuotaExhausted('gemini', 'Daily limit reached');
       const mirrored = readObserverHealth(join(paths.dataDir(), OBSERVER_HEALTH_FILENAME))!.quotaCooldown!;
       expect(mirrored.servingProvider).toBeUndefined();
@@ -674,6 +1027,46 @@ describe('provider-dispatch', () => {
       pinGeminiPrimary('claude');
       expect(quotaFallbackTarget('gemini')).toBe('claude');
       expect(quotaFallbackTarget('claude')).toBeNull();
+    });
+
+    it('keeps cmem gateway cooldowns provider-wide, so a model change does not lift the gateway breaker', () => {
+      resetQuotaCooldownsForTesting();
+      pinOpenRouterEnv();
+      const gatewayHold = recordQuotaExhausted('openrouter', 'gateway quota', undefined, Date.now());
+      expect(gatewayHold.scope).toBeUndefined();
+      expect(gatewayHold.endpointScope).toBeUndefined();
+      // A personal OpenRouter endpoint is still scoped by endpoint and model.
+      clearQuotaCooldown('openrouter');
+      pinOpenRouterEnv({ CLAUDE_MEM_OPENROUTER_BASE_URL: 'https://openrouter.ai/api/v1' });
+      const personalHold = recordQuotaExhausted('openrouter', 'personal quota', undefined, Date.now());
+      expect(personalHold.scope).toMatch(/^[0-9a-f]{16}$/);
+      clearQuotaCooldown('openrouter');
+    });
+
+    it('does not route an iceman session around openai-compatible when only the beam session scope is in quota cooldown', () => {
+      const saved = {
+        CLAUDE_MEM_PROVIDER: process.env.CLAUDE_MEM_PROVIDER,
+        CLAUDE_MEM_OPENAI_COMPAT_BASE_URL: process.env.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
+        CLAUDE_MEM_OPENAI_COMPAT_API_KEY: process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY,
+        CLAUDE_MEM_OPENAI_COMPAT_MODEL: process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL,
+        CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION: process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION,
+        CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER,
+      };
+      try {
+        process.env.CLAUDE_MEM_PROVIDER = 'openai-compatible';
+        process.env.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL = 'https://go.example/v1';
+        process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'sk-test-1234';
+        process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL = 'beam';
+        process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION = 'true';
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'claude';
+        recordQuotaExhausted('openai-compatible', 'beam 429', 'rate_limit', Date.now(), undefined, undefined, undefined, { sessionModel: 'beam' });
+        expect(selectProviderForGenerator('opencode', 'iceman').provider).toBe('openai-compatible');
+      } finally {
+        for (const [k, v] of Object.entries(saved)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
     });
   });
 });

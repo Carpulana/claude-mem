@@ -7,17 +7,16 @@ Sources: box Claude Code transcripts (agent turns plus tagged user turns) and cl
 `user_prompts` rows (local and replica, tagged). Grok Bot chats stay "unavailable" (R1).
 Field names were verified on box transcripts 2026-09-25 (plan 2B.7): assistant lines carry
 `message.content[] {type: text|tool_use {id, name, input}}`, user lines carry
-`{type: tool_result {tool_use_id, is_error, content}}` or text; `entrypoint` is cli | sdk-cli | sdk-ts.
+`{type: tool_result {tool_use_id, is_error, content}}` or text; `entrypoint` is cli | claude-desktop | sdk-cli | sdk-ts.
 """
 import collections
 import datetime as dt
-import glob
 import hashlib
 import json
 import os
 import re
 
-from . import costs, prices, transcripts
+from . import costs, owner, prices, transcripts
 from .period import PT
 
 # ---- constants (plan 2B.1) ----
@@ -30,18 +29,42 @@ TEXT_KEEP = 6000             # chars of assistant text kept per turn (bounded me
 RESULT_KEEP = 2048           # first 2 KB of a tool result (S1 rule)
 INPUT_KEEP = 1500
 HEADLESS = ("sdk-cli", "sdk-ts")
+TYPED = ("cli", "claude-desktop")   # where the owner types
+AUTOMATED = ("task_notification", "sdk", "scheduled", "peer", "host_synthetic")   # turnOrigin of a turn nobody typed
 
 # Frustration Arc markers (MI:7) plus the agent markers in plan 2B.1 and the relay/automation
 # prefixes seen in claude-mem user_prompts on this box (2026-09-26 probe).
+# Explicit relay labels identify automated steering independently of the owner's name. The label is
+# matched case-sensitively (the patterns below compile with re.I), so a person typing
+# "Correction from earlier: ..." or "Reset from scratch: ..." stays human.
+NAMED_CORRECTION = r"(?-i:(?:STEER|RESET|CORRECTION) from)[ \t]+[^\s:][^\r\n:]*:"
 BOT_MARKERS = re.compile(
-    r"^\s*(STEER from Alex|HOUSE LOCK|\[SAND_HIDDEN_PROMPT\]|<system-reminder>|<timestamp>|<cross-session-message|<command-|<local-command|"
+    rf"^\s*{NAMED_CORRECTION}|"
+    r"^\s*(HOUSE LOCK|\[SAND_HIDDEN_PROMPT\]|<system-reminder>|<timestamp>|<cross-session-message|<command-|<local-command|"
     r"\[Request interrupted|MAKE-PLAN\b|make-plan ONLY|# make-plan|Branch: [\w/.-]+ \(this worktree|"
     r"\[Cross-session idle notice\]|\[Group chat:|\[Artifact comment|Agent sweep|AJ email check|Quiet overnight|"
     r"You name new code workspaces|You are\b|/do\b|/make-plan\b|/loop\b|/claude-mem:|/ccs-|/[a-z][\w-]*:[a-z][\w-]*\b|"
-    r"(STEER|RESET|CORRECTION) from Alex|Resuming after|\[SYSTEM NOTIFICATION|<task-notification>|<pasted_content)"
-    r"|^.{0,200}\bAlex (asked|said|wants|greened|approved)\b"            # third-person relays of Alex are agent-written
+    r"Resuming after|\[SYSTEM NOTIFICATION|<task-notification>|<pasted_content)"
     r"|^(?=.{400,})[^\n]{0,300}\bYou are (a|an|the|in|one|running|working)\b", re.I | re.S)   # long briefs that address the agent
-CORRECTION = re.compile(r"^\s*(STEER|RESET|CORRECTION) from Alex|\bSTEER\b.{0,10}\bfrom Alex\b|^\s*(RESET|CORRECTION):", re.I)
+_THIRD_PERSON = r"(asked|said|wants|greened|approved)"
+CORRECTION = re.compile(rf"^\s*{NAMED_CORRECTION}|^\s*(RESET|CORRECTION):", re.I)
+
+
+def bot_text(text):
+    """True for an automated relay. "<owner> asked|said|wants|greened|approved" and a label without a colon
+    ("STEER from <owner> ...") count only when an owner name is configured; otherwise they are name-free and do not fire."""
+    if BOT_MARKERS.search(text or ""): return True
+    who = owner.alt()
+    if not who or not text: return False
+    return re.search(rf"^\s*(STEER|RESET|CORRECTION) from {who}(?!\w)|^.{{0,200}}(?<!\w){who} {_THIRD_PERSON}\b", text, re.I | re.S) is not None
+
+
+def is_correction(text):
+    """A steer / reset / correction message: the named label, a bare RESET:/CORRECTION:, or, with an owner
+    configured, "STEER from <owner>" without a colon."""
+    if CORRECTION.search(text or ""): return True
+    who = owner.alt()
+    return bool(who and text and re.search(rf"^\s*(STEER|RESET|CORRECTION) from {who}(?!\w)|\bSTEER\b.{{0,10}}\bfrom {who}(?!\w)", text, re.I))
 PROFANITY = re.compile(r"\b(fuck\w*|shit\w*|wtf|goddamn)\b", re.I)
 FRUSTRATION_PHRASE = re.compile(r"\b(i told you|i said|why did you|who (said|made|told)|stop|never|again)\b", re.I)
 SECRET_RE = re.compile(r"(sk-or-[\w-]+|sk-[\w-]{8,}|Bearer\s+\S+|ghp_\w+|gho_\w+|xox[abp]-[\w-]+|AKIA\w{12,}|[A-Za-z0-9+/=_-]{32,})")
@@ -116,14 +139,13 @@ def new_session():
 def scan(s_ms, e_ms, session=None, pattern=transcripts.CLAUDE_GLOB):
     """Stream the window's Claude Code transcripts (same glob and mtime prefilter as Phase 1).
     Returns {sessionId: {entrypoint, turns: {key: turn}, users: [user event], files}}.
-    A turn = one assistant API reply keyed (message.id, requestId) with its text, tool_uses and usage."""
+    A turn = one assistant API reply keyed by transcripts.assistant_key with its text, tool_uses and usage."""
     s_dt = dt.datetime.fromtimestamp(s_ms / 1000, PT) if s_ms is not None else None
-    files = [f for f in glob.glob(os.path.expanduser(pattern), recursive=True)
-             if s_dt is None or dt.datetime.fromtimestamp(os.path.getmtime(f), PT) >= s_dt]
+    files = transcripts.claude_files(s_dt, pattern)
     sessions = collections.defaultdict(new_session)
     for f in files:
         with open(f, encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
+            for line_no, line in enumerate(fh, 1):
                 if '"timestamp"' not in line or ('"assistant"' not in line and '"user"' not in line): continue
                 if session is not None and session not in line: continue
                 try: d = json.loads(line)
@@ -139,7 +161,7 @@ def scan(s_ms, e_ms, session=None, pattern=transcripts.CLAUDE_GLOB):
                 if d.get("entrypoint") and not S["entrypoint"]: S["entrypoint"] = d["entrypoint"]
                 m = d.get("message") or {}
                 if typ == "assistant":
-                    key = (m.get("id"), d.get("requestId"))
+                    key = transcripts.assistant_key(d, m, f, line_no)
                     T = S["turns"].get(key)
                     if T is None:
                         u = m.get("usage") or {}
@@ -150,7 +172,7 @@ def scan(s_ms, e_ms, session=None, pattern=transcripts.CLAUDE_GLOB):
                     for b in _blocks(m.get("content")):
                         if b.get("type") == "text" and len(T["text"]) < TEXT_KEEP: T["text"] += (b.get("text") or "")[:TEXT_KEEP]
                         elif b.get("type") == "tool_use":
-                            inp = b.get("input"); inp_s = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True)
+                            inp = b.get("input"); inp_s = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True, ensure_ascii=False)
                             T["tool_uses"].append(dict(id=b.get("id"), name=b.get("name") or "", input=inp if isinstance(inp, dict) else {}, input_s=inp_s[:INPUT_KEEP]))
                 else:
                     blocks = _blocks(m.get("content")); results = []; texts = []
@@ -160,7 +182,7 @@ def scan(s_ms, e_ms, session=None, pattern=transcripts.CLAUDE_GLOB):
                         elif b.get("type") == "text": texts.append(b.get("text") or "")
                     text = "\n".join(texts).strip()
                     if not results and not text: continue
-                    if d.get("isMeta") and not results: continue                  # harness meta lines are not prompts
+                    if (d.get("isMeta") or d.get("isCompactSummary")) and not results: continue   # harness lines are not prompts
                     S["users"].append(dict(ts_ms=t_ms, text=text[:TEXT_KEEP], results=results, sidechain=bool(d.get("isSidechain")),
                                           uuid=d.get("uuid"), turn_origin=d.get("turnOrigin")))
     return dict(sessions), dict(files_seen=len(files))
@@ -168,12 +190,12 @@ def scan(s_ms, e_ms, session=None, pattern=transcripts.CLAUDE_GLOB):
 
 # ---- human-or-bot tagging (R2) ----
 def session_tag(S):
-    """alex_direct (interactive cli, no agent-prompt markers) | agent_relayed | unknown (plan 2B.1)."""
+    """alex_direct (terminal or desktop app, no agent-prompt markers) | agent_relayed | unknown (plan 2B.1)."""
     prompts = [u for u in S["users"] if u["text"] and not u["sidechain"] and not u["results"]]
     if S["entrypoint"] in HEADLESS: return "agent_relayed"
-    marked = [bool(BOT_MARKERS.search(u["text"])) for u in prompts]
-    if marked and (marked[0] or all(marked)): return "agent_relayed"        # launched by an agent, or nothing but relays
-    if S["entrypoint"] == "cli" and prompts: return "alex_direct"           # a marker later on tags that prompt alone (tag_user_turns)
+    marked = [bot_text(u["text"]) for u in prompts]
+    if marked and (marked[0] or all(m or u.get("turn_origin") in AUTOMATED for m, u in zip(marked, prompts))): return "agent_relayed"   # launched by an agent, or nothing but relays
+    if S["entrypoint"] in TYPED and prompts: return "alex_direct"           # a marker later on tags that prompt alone (tag_user_turns)
     return "unknown"
 
 
@@ -181,7 +203,7 @@ def tag_user_turns(S):
     tag = session_tag(S); S["tag"] = tag
     for u in S["users"]:
         if u["results"] and not u["text"]: u["author"] = "tool"; continue
-        if u["sidechain"] or tag == "agent_relayed" or BOT_MARKERS.search(u["text"]) or u.get("turn_origin") in ("task_notification", "sdk", "scheduled", "peer"):
+        if u["sidechain"] or tag == "agent_relayed" or bot_text(u["text"]) or u.get("turn_origin") in AUTOMATED:
             u["author"] = "bot"
         elif tag == "alex_direct": u["author"] = "human"
         else: u["author"] = "unknown"
@@ -190,7 +212,7 @@ def tag_user_turns(S):
 
 def tag_prompt_row(text):
     """A claude-mem user_prompts row is human only when it passes the marker filter."""
-    return "bot" if BOT_MARKERS.search(text or "") else "human"
+    return "bot" if bot_text(text) else "human"
 
 
 # ---- pricing turns ----
@@ -231,7 +253,8 @@ def human_messages(sessions, prompt_rows):
             tags[u["author"]] += 1
             msgs[sid].append(dict(ts_ms=u["ts_ms"], text=u["text"], author=u["author"], source="transcript"))
     for r in prompt_rows:
-        if r["session"] in sessions: continue
+        S = sessions.get(r["session"])
+        if S and S["files"]: continue               # a Codex session joins from usage rows alone, without its prompts
         a = tag_prompt_row(r["text"]); tags[a] += 1
         msgs[r["session"]].append(dict(ts_ms=r["ts_ms"], text=r["text"], author=a, source="user_prompts", device=r["device"]))
     for v in msgs.values(): v.sort(key=lambda m: m["ts_ms"])
@@ -298,7 +321,7 @@ def failure_spans(S, msgs):
     turns = ordered_turns(S); out = collections.defaultdict(set)
     users = [u for u in S["users"] if u["text"] and not u["results"]]
     for i, u in enumerate(users):
-        if CORRECTION.search(u["text"]):
+        if is_correction(u["text"]):
             prev = users[i - 1]["ts_ms"] if i else (u["ts_ms"] - WASTED_CAP_MS)
             for T in turns:
                 if prev <= T["ts_ms"] < u["ts_ms"]: out["Rework"].add(T["key"])

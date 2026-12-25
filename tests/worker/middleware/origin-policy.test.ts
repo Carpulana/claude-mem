@@ -10,6 +10,7 @@ import {
   parseAllowedOriginsSetting,
   type WorkerOriginPolicy,
 } from '../../../src/services/worker/http/middleware.js';
+import { isSameHostOrigin } from '../../../src/services/worker/http/origin-policy.js';
 import { Server } from '../../../src/services/server/Server.js';
 
 // plan-23 step 4: same-host origins and an explicit allowlist for CORS, plus a
@@ -248,6 +249,23 @@ describe('browser deletes', () => {
     expect(isOwnPageOrigin('http://localhost:37777', undefined, defaultPolicy)).toBe(false);
     expect(isOwnPageOrigin('not a url', 'localhost:37777', defaultPolicy)).toBe(false);
   });
+
+  it('normalizes default ports and rejects non-origin or malformed Host inputs', () => {
+    expect(isSameHostOrigin('http://192.168.1.20:80', '192.168.1.20:80')).toBe(true);
+    expect(isSameHostOrigin('http://192.168.1.20', '192.168.1.20:80')).toBe(true);
+    expect(isSameHostOrigin('https://mybox.local:443', 'mybox.local:443')).toBe(true);
+    expect(isSameHostOrigin('https://mybox.local', 'mybox.local:443')).toBe(true);
+    expect(isSameHostOrigin('http://192.168.1.20:80', '192.168.1.20:443')).toBe(false);
+    expect(isSameHostOrigin('ftp://192.168.1.20:37777', '192.168.1.20:37777')).toBe(false);
+    expect(isSameHostOrigin('http://user@192.168.1.20:37777', '192.168.1.20:37777')).toBe(false);
+    expect(isSameHostOrigin('http://192.168.1.20:37777/path', '192.168.1.20:37777')).toBe(false);
+    expect(isSameHostOrigin('http://192.168.1.20:37777', '192.168.1.20:37777/path')).toBe(false);
+
+    expect(isOwnPageOrigin('http://192.168.1.20', '192.168.1.20:80', defaultPolicy)).toBe(true);
+    expect(isOwnPageOrigin('http://localhost:37777/path', 'localhost:37777', defaultPolicy)).toBe(false);
+    expect(isOwnPageOrigin('http://user@localhost:37777', 'localhost:37777', defaultPolicy)).toBe(false);
+    expect(isOwnPageOrigin('http://localhost:37777', '127.0.0.1:37777/evil', defaultPolicy)).toBe(false);
+  });
 });
 
 describe('settings', () => {
@@ -307,6 +325,51 @@ describe('Server wiring', () => {
     try {
       expect((await request(port, { path: '/api/health', headers: { Host: 'evil.example' } })).status).toBe(403);
       expect((await request(port, { path: '/api/health', headers: { Host: `127.0.0.1:${port}` } })).status).toBe(200);
+    } finally {
+      await stop(instance);
+    }
+  });
+
+  // The Host guard has to run before CORS: isSameHostOrigin and isOwnPageOrigin
+  // are safe only behind the Host check (origin-policy.ts). If CORS ran first,
+  // a rebound page would get Access-Control-Allow-Origin on the refusal, and its
+  // preflight would be answered 204 by CORS before the Host check ever ran.
+  it('refuses an untrusted Host before CORS can admit its Origin', async () => {
+    const instance = server(defaultPolicy);
+    const port = await start(instance);
+    try {
+      const reboundOrigins = [
+        `http://attacker.example:${port}`, // same host as Host: admitted by isSameHostOrigin
+        `http://127.0.0.1:${port}`,        // loopback: admitted by isLocalhostOrigin
+      ];
+      for (const origin of reboundOrigins) {
+        const refused = await request(port, {
+          path: '/api/health',
+          headers: { Host: `attacker.example:${port}`, Origin: origin },
+        });
+        expect(refused.status).toBe(403);
+        expect(JSON.parse(refused.body).error).toBe('Forbidden');
+        expect(refused.headers['access-control-allow-origin']).toBeUndefined();
+      }
+
+      const preflight = await request(port, {
+        method: 'OPTIONS',
+        path: '/api/health',
+        headers: {
+          Host: `attacker.example:${port}`,
+          Origin: `http://attacker.example:${port}`,
+          'Access-Control-Request-Method': 'DELETE',
+        },
+      });
+      expect(preflight.status).toBe(403);
+      expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
+
+      const trusted = await request(port, {
+        path: '/api/health',
+        headers: { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` },
+      });
+      expect(trusted.status).toBe(200);
+      expect(trusted.headers['access-control-allow-origin']).toBe(`http://127.0.0.1:${port}`);
     } finally {
       await stop(instance);
     }

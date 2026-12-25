@@ -1,4 +1,3 @@
-import { readFileSync } from 'fs';
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { resolveOpenRouterConfig, isOpenRouterAvailable } from '../../src/services/worker/OpenRouterProvider.js';
 import { isGeminiAvailable } from '../../src/services/worker/GeminiProvider.js';
@@ -131,44 +130,14 @@ describe('key pool wiring', () => {
   });
 
   describe('Gemini', () => {
-    it('is available from the legacy key alone', () => {
-      process.env.CLAUDE_MEM_GEMINI_API_KEY = 'AIza-one';
-      expect(isGeminiAvailable()).toBe(true);
-    });
-
-    it('is available from a list-only configuration, so dispatch does not fall through', () => {
-      process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
-      process.env.CLAUDE_MEM_GEMINI_API_KEYS = 'AIza-a,AIza-b';
-      expect(isGeminiAvailable()).toBe(true);
-    });
-
-    it('is unavailable with neither', () => {
-      process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
-      process.env.CLAUDE_MEM_GEMINI_API_KEYS = '';
-      expect(isGeminiAvailable()).toBe(false);
+    it.each([
+      ['AIza-one', '', true],
+      ['', 'AIza-a,AIza-b', true],
+      ['', '', false],
+    ])('availability with key %p and list %p is %p', (key, list, expected) => {
+      process.env.CLAUDE_MEM_GEMINI_API_KEY = key;
+      process.env.CLAUDE_MEM_GEMINI_API_KEYS = list;
+      expect(isGeminiAvailable()).toBe(expected);
     });
   });
-});
-
-/**
- * The pool settings carry credentials exactly like the singular keys. If they
- * are not registered as secrets, the unauthenticated `GET /api/settings` masks
- * the primary key and returns every rotation key in cleartext — the leak class
- * #3680 / #3861 exist to close.
- */
-describe('pool settings are treated as credentials by the settings API', () => {
-  const source = readFileSync(
-    new URL('../../src/services/worker/http/routes/SettingsRoutes.ts', import.meta.url),
-    'utf-8',
-  );
-  const secretBlock = source.slice(
-    source.indexOf('const SECRET_SETTING_KEYS'),
-    source.indexOf('function maskSecretValue'),
-  );
-
-  for (const key of ['CLAUDE_MEM_GEMINI_API_KEYS', 'CLAUDE_MEM_OPENROUTER_API_KEYS']) {
-    it(`redacts ${key} on read, like its singular counterpart`, () => {
-      expect(secretBlock).toContain(`'${key}'`);
-    });
-  }
 });

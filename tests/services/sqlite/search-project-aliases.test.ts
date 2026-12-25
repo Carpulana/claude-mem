@@ -32,6 +32,28 @@ function seedObservation(memorySessionId: string, project: string, title: string
   }
 }
 
+function seedSummary(memorySessionId: string, project: string, mergedInto: string | null = null): void {
+  // Keep the session's key separate so only the summary can supply this alias.
+  const sessionDbId = store.createSDKSession(`content-${memorySessionId}`, 'summary-host', 'summary prompt');
+  store.ensureMemorySessionIdRegistered(sessionDbId, memorySessionId);
+  store.storeSummary(memorySessionId, project, {
+    request: 'SUMMARY_KEY_RECORD',
+    investigated: 'project aliases',
+    learned: 'summary-only spelling',
+    completed: 'summary saved',
+    next_steps: 'read context',
+    notes: null,
+  }, 1);
+  if (mergedInto) {
+    const statement = store.db.prepare('UPDATE session_summaries SET merged_into_project = ? WHERE memory_session_id = ?');
+    try {
+      statement.run(mergedInto, memorySessionId);
+    } finally {
+      statement.finalize();
+    }
+  }
+}
+
 beforeEach(() => {
   store = new SessionStore(':memory:');
   search = new SessionSearch(store.db);
@@ -91,12 +113,19 @@ describe('by-file search follows merged_into_project for summaries (gate P2-16)'
 });
 
 describe('projectReadKeys', () => {
-  it('lists every stored spelling and the projects merged into the requested ones', () => {
-    seedObservation('mem-case', 'API', 'CASE_VARIANT_RECORD');
-    seedObservation('mem-merged', 'old-folder', 'MERGED_RECORD', 'acme/api');
 
-    expect(projectReadKeys(store.db, ['api', 'acme/api']).sort()).toEqual(['API', 'acme/api', 'api', 'old-folder']);
-    expect(projectReadKeys(store.db, ['never-seen'])).toEqual(['never-seen']);
+  it('preserves spellings found only in session metadata or summaries without duplicating requested keys', () => {
+    store.createSDKSession('content-metadata-only', 'Api', 'metadata-only prompt');
+    seedSummary('mem-summary-case', 'aPI');
+
+    expect(projectReadKeys(store.db, [' api ', 'API', 'api', '', '   ']).sort()).toEqual([' api ', 'API', 'Api', 'aPI', 'api']);
+    expect(projectReadKeys(store.db, [' api '])).toEqual([' api ']);
     expect(projectReadKeys(store.db, [])).toEqual([]);
+  });
+
+  it('includes a source project represented only by summaries merged into the requested key', () => {
+    seedSummary('mem-summary-merged', 'old-summary-folder', 'acme/api');
+
+    expect(projectReadKeys(store.db, ['acme/api']).sort()).toEqual(['acme/api', 'old-summary-folder']);
   });
 });

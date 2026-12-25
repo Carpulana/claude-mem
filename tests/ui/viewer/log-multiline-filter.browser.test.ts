@@ -1,20 +1,17 @@
 import { expect, it } from 'bun:test';
-import { build } from 'esbuild';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-
-const chrome = Bun.which('google-chrome') ?? Bun.which('chromium')
-  ?? (existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : null);
+import {
+  FIXTURE_PAGE_HTML, chromeExecutablePath, compileBrowserFixture, htmlResponse, launchChrome, scriptResponse, withTimeout,
+  type OwnedChrome,
+} from '../../helpers/chrome-devtools';
 
 for (const truncated of [false, true]) {
-  (chrome ? it : it.skip)(`filters ${truncated ? 'a real 1,000-line tail starting inside' : 'complete'} multiline logger records`, async () => {
+  (chromeExecutablePath ? it : it.skip)(`filters ${truncated ? 'a real 1,000-line tail starting inside' : 'complete'} multiline logger records`, async () => {
     const owned = mkdtempSync(join(tmpdir(), 'claude-mem-log-filter-'));
-    const profile = join(owned, 'browser');
-    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let chrome: OwnedChrome | undefined;
     let server: ReturnType<typeof Bun.serve> | undefined;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       // Load the real logger in its own process with paths isolated before any import.
       const emit = Bun.spawn([process.execPath, '--eval', `
@@ -44,70 +41,64 @@ for (const truncated of [false, true]) {
         expect(logs.split('\n')).toHaveLength(1000);
         expect(logs).not.toStartWith('[');
       }
-      const bundle = await build({
-        write: false, bundle: true, platform: 'browser', format: 'iife',
-        define: { 'process.env.NODE_ENV': '"production"' },
-        stdin: { resolveDir: resolve(import.meta.dir, '../../..'), loader: 'tsx', contents: `
+      const bundle = compileBrowserFixture(`
           import React from 'react';
           import { createRoot } from 'react-dom/client';
-          import { LogsDrawer } from './src/ui/viewer/components/LogsModal';
-          createRoot(document.getElementById('root')).render(<LogsDrawer isOpen={true} onClose={() => {}} />);
+          import { LogsPage } from './src/ui/viewer/components/LogsPage';
+          createRoot(document.getElementById('root')).render(<LogsPage />);
           async function settle() { for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame); }
           function messages() {
-            const text = document.querySelector('.console-content').textContent;
+            const text = document.querySelector('.mem-logs-list').textContent;
             return {
               debug: text.includes('OWNED_DEBUG_PAYLOAD'),
               error: text.includes('OWNED_ERROR_FRAME'),
               db: text.includes('OWNED_DB'),
               raw: text.includes('OWNED_UNCLASSIFIED'),
-              payloadRaw: [...document.querySelectorAll('.log-line-raw')].some(x => x.textContent.includes('OWNED_DEBUG_PAYLOAD')),
+              payloadRaw: [...document.querySelectorAll('.mem-log-raw')].some(x => x.textContent.includes('OWNED_DEBUG_PAYLOAD')),
             };
           }
-          function section(label) { return [...document.querySelectorAll('.console-filter-section')].find(x => x.textContent.startsWith(label)); }
+          // The severity control in the first row, and a component's tick box behind Filter.
+          function severity(words) { return [...document.querySelectorAll('.mem-logs-level')].find(x => x.textContent.startsWith(words)); }
+          function component(words) { return [...document.querySelectorAll('.mem-logs-choices label')].find(x => x.textContent === words).querySelector('input'); }
           (async () => {
             try {
               const deadline = Date.now() + 10000;
-              while (!document.querySelector('.log-message')) {
+              while (!document.querySelector('.mem-log-message')) {
                 if (Date.now() > deadline) throw new Error('Logs did not load');
                 await new Promise(resolve => setTimeout(resolve, 10));
               }
               await settle();
               const report = { initial: messages() };
-              const levels = section('Levels:');
-              for (const title of ['Debug', 'Info', 'Warn']) levels.querySelector('[title="' + title + '"]').click();
+              severity('Errors').click();
               await settle();
               report.errorOnly = messages();
-              for (const title of ['Debug', 'Info', 'Warn']) levels.querySelector('[title="' + title + '"]').click();
+              severity('All levels').click();
               await settle();
-              const components = section('Components:');
-              components.querySelector('.console-filter-action').click(); await settle();
+              document.querySelector('.mem-logs-filter').click(); await settle();
+              const selectAll = () => document.querySelector('.mem-logs-select');
+              selectAll().click(); await settle();
               report.none = messages();
-              components.querySelector('[title="Worker"]').click(); await settle();
+              component('Worker').click(); await settle();
               report.worker = messages();
-              components.querySelector('[title="Worker"]').click(); await settle();
-              components.querySelector('.console-filter-action').click(); await settle();
+              component('Worker').click(); await settle();
+              selectAll().click(); await settle();
               report.all = messages();
               await fetch('/result', { method: 'POST', body: JSON.stringify(report) });
             } catch (error) { await fetch('/result', { method: 'POST', body: JSON.stringify({ failure: String(error) }) }); }
           })();
-        ` },
-      });
+        `);
       let report!: (value: unknown) => void;
       const result = new Promise(resolve => { report = resolve; });
       server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
         const path = new URL(request.url).pathname;
-        if (path === '/') return new Response('<div id="root"></div><script src="/fixture.js"></script>', { headers: { 'Content-Type': 'text/html' } });
-        if (path === '/fixture.js') return new Response(bundle.outputFiles[0].text, { headers: { 'Content-Type': 'application/javascript' } });
+        if (path === '/') return htmlResponse(FIXTURE_PAGE_HTML);
+        if (path === '/fixture.js') return scriptResponse(bundle);
         if (path === '/api/logs') return Response.json({ logs });
         if (path === '/result') { report(await request.json()); return new Response('received'); }
         return new Response('not found', { status: 404 });
       } });
-      child = Bun.spawn([chrome!, '--headless', '--no-sandbox', '--disable-gpu',
-        '--disable-background-networking', '--no-first-run', `--user-data-dir=${profile}`, server.url.href],
-        { stdout: 'ignore', stderr: 'ignore' });
-      const received = await Promise.race([result, new Promise(resolve => {
-        timeout = setTimeout(() => resolve({ failure: 'Browser timed out' }), 20000);
-      })]);
+      chrome = launchChrome(server.url.href, { profilePrefix: 'claude-mem-log-filter-browser-' });
+      const received = await withTimeout(result, 20000, 'Browser timed out');
       const all = { debug: true, error: true, db: true, raw: !truncated, payloadRaw: true };
       expect(received).toEqual({
         initial: all,
@@ -117,8 +108,7 @@ for (const truncated of [false, true]) {
         all,
       });
     } finally {
-      clearTimeout(timeout);
-      if (child) { child.kill(); await child.exited; }
+      await chrome?.close();
       server?.stop(true);
       rmSync(owned, { recursive: true, force: true });
     }

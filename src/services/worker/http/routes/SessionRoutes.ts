@@ -1,32 +1,42 @@
 
 import express, { Request, Response } from 'express';
 import { z } from 'zod';
-import { ingestObservation, ingestSummarize, ingestSessionEnd, type IngestContext } from '../shared.js';
+import { ingestObservation, ingestSummarize, ingestSessionEnd, logDeletedSessionSkip, type IngestContext } from '../shared.js';
 import { validateBody } from '../middleware/validateBody.js';
 import { requireLocalhost } from '../middleware.js';
+import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import { logger } from '../../../../utils/logger.js';
-import { stripMemoryTags, isCodexInternalPrompt, isInternalProtocolPayload } from '../../../../utils/tag-stripping.js';
+import { stripMemoryTags, isCodexInternalPrompt, isGrokBotInternalPrompt, isInternalProtocolPayload } from '../../../../utils/tag-stripping.js';
 import { SessionManager } from '../../SessionManager.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
 import { ClaudeProvider } from '../../ClaudeProvider.js';
 import { GeminiProvider } from '../../GeminiProvider.js';
 import { OpenRouterProvider } from '../../OpenRouterProvider.js';
-import { OpenAICompatProvider } from '../../OpenAICompatProvider.js';
+import { OpenAICompatProvider, getLastSessionHostCwd } from '../../OpenAICompatProvider.js';
 import type { CodexProvider } from '../../CodexProvider.js';
+import { claudeQuotaStandIn } from '../../../../shared/claude-fallback-readiness.js';
 import { getSelectedProvider, recordCmemFallbackIfEligible, releaseCmemGatewayProbe, selectProviderForGenerator, type SelectableProvider } from '../../provider-dispatch.js';
 import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
 import { PrivacyCheckValidator } from '../../validation/PrivacyCheckValidator.js';
-import { MEDIA_PROMPT_PLACEHOLDER } from '../../../sqlite/prompt-storage.js';
+import { MAIN_THREAD_AGENT_ID, MEDIA_PROMPT_PLACEHOLDER } from '../../../sqlite/prompt-storage.js';
+import { parseRulesInjectMode } from '../../../../shared/rules-inject-mode.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
+import { isObserverCaptureEnabled } from '../../../../shared/observer-capture.js';
 import { USER_SETTINGS_PATH, ensureObserverSessionsDir } from '../../../../shared/paths.js';
+import { takeTeamAppAsks } from '../../../../shared/team-apps.js';
+import { teamBrainConnection } from '../../../../shared/teambrain.js';
 import { getProjectContext, isProjectKeySource } from '../../../../utils/project-name.js';
 import { isProjectExcluded } from '../../../../utils/project-filter.js';
 import { startGeneratorWithProvider } from '../../session/GeneratorRunner.js';
 import { captureEvent } from '../../../telemetry/telemetry.js';
+import { recordWorkStatePrompt, recordWorkStatePrivacy } from '../../../telemetry/work-state.js';
 import { firstPartySkillFromSlashPrompt } from '../../../telemetry/skill-id.js';
 import { SessionCompletionHandler } from '../../session/SessionCompletionHandler.js';
+import { isSimpleTierMessage, namesSameClaudeModel } from '../../session/tier-routing.js';
+import { resolveTierAlias } from '../../model-aliases.js';
+import { runThenExitWorkerProcess } from '../../../server/exitWorkerProcess.js';
 import { USER_PROMPT_DEDUPE_WINDOW_MS } from '../../../../shared/user-prompts.js';
 import {
   CLAUDE_CLI_SETUP_RECHECK_COOLDOWN_MS,
@@ -45,10 +55,12 @@ import {
   isQuotaCooldownActive,
   cooldownAppliesToCurrentAccount,
   resolveQuotaCooldownMs,
+  type ProviderScopeContext,
 } from '../../../../shared/quota-cooldown.js';
 import { isClassified, type ClassifiedProviderError } from '../../provider-errors.js';
 import { classifyClaudeError } from '../../ClaudeProvider.js';
 import { isSessionParkedForSlot } from '../../../../supervisor/process-registry.js';
+import { normalizeSessionObserverConfigDir, observerUsesSessionAccount, sessionObserverProfileKey } from '../../../../shared/observer-account.js';
 import {
   canAttemptClaudeCliSelfHeal,
   recordClaudeCliSelfHealAttempt,
@@ -57,8 +69,48 @@ import {
   SELF_HEAL_MAX_ATTEMPTS,
 } from '../../stale-spawn-recovery.js';
 import type { TelegramWrapupFormatterInput } from '../../../integrations/TelegramWrapupNotifier.js';
+import { isValidModeId } from '../../../domain/mode-validation.js';
+import { readProjectModeId } from '../../../../utils/project-mode-file.js';
+import { transcriptTurnSchema } from '../../../../shared/archived-turn.js';
+import { isTrustedMediaRead } from './MediaRoutes.js';
+import { keepTurnTranscript } from '../../transcript-capture.js';
+import type { ConversationObserverInput, ConversationObserverReply } from '../../conversation-observation.js';
 
-const MAX_USER_PROMPT_BYTES = 256 * 1024;
+export const MAX_USER_PROMPT_BYTES = 256 * 1024;
+
+/**
+ * Apply one prompt's observer selection to a live session. The model and the
+ * provider are one host choice: the provider selects the map entry that
+ * translates the model. A provider replaces the stored one whenever it
+ * arrives; a prompt without a provider keeps the previous one only while the
+ * model is unchanged, because only a new model makes that provider stale. A
+ * prompt without a model changes nothing.
+ */
+function applyObserverSelection(
+  session: { observerModel?: string; observerProvider?: string },
+  observerModel: string | undefined,
+  observerProvider: string | undefined,
+): void {
+  if (!observerModel) return;
+  const modelChanged = session.observerModel !== observerModel;
+  session.observerModel = observerModel;
+  if (observerProvider) session.observerProvider = observerProvider;
+  else if (modelChanged) session.observerProvider = undefined;
+}
+
+// The session write endpoints are state-changing, so a browser page served
+// from a different local port may not call them. Origin-less callers (hooks,
+// the CLI, curl) pass. There is deliberately no requireLocalhost here: remote
+// capture (docs/remote-worker-capture.md), Docker bridge clients and the
+// OpenCode/Pi/DSH integrations call these routes from non-loopback peers, and
+// non-loopback writes are governed by the remote read-only guard instead.
+function rejectForeignLoopbackBrowserWrite(req: Request, res: Response, next: () => void): void {
+  if (isForeignLoopbackBrowserWrite(req)) {
+    res.status(403).json({ error: 'Session writes from a different localhost origin are not allowed' });
+    return;
+  }
+  next();
+}
 
 export class SessionRoutes extends BaseRouteHandler {
   // #2756 round 3: ensureGeneratorRunning is called from independent HTTP
@@ -91,6 +143,7 @@ export class SessionRoutes extends BaseRouteHandler {
   ) {
     super();
     this.sessionManager.setTelegramWrapupFormatter?.(this.formatTelegramWrapup);
+    this.sessionManager.setConversationObserver?.(this.observeConversation);
   }
 
   /**
@@ -135,16 +188,68 @@ export class SessionRoutes extends BaseRouteHandler {
       maxAttempts: SELF_HEAL_MAX_ATTEMPTS,
     });
     this.claudeSelfHealTriggered = true;
-    void this.workerService.shutdown('restart');
+    // A shutdown already in flight owns the exit: ending the process here would cut its drain and successor spawn.
+    if (this.workerService.shutdownInProgress) return true;
+    void runThenExitWorkerProcess(() => this.workerService.shutdown('restart'));
     return true;
   }
 
-  private formatTelegramWrapup = async (input: TelegramWrapupFormatterInput): Promise<string> => {
+  /**
+   * The provider a standalone request (wrap-up, conversation observation)
+   * goes to: the session's current provider when it has one, otherwise the
+   * one a new generator would pick.
+   */
+  private selectStandaloneProvider(input: { sessionDbId: number; platformSource: string }) {
     const activeSession = this.sessionManager.getSession(input.sessionDbId);
+    const claudeProfile = activeSession ? sessionObserverProfileKey(activeSession) : undefined;
     const selection = activeSession?.currentProvider
       ? { provider: activeSession.currentProvider, gatewayProbeClaimId: null }
-      : selectProviderForGenerator();
+      : claudeProfile === undefined
+        ? selectProviderForGenerator(activeSession?.platformSource ?? input.platformSource, activeSession?.observerModel)
+        : selectProviderForGenerator(
+            activeSession?.platformSource ?? input.platformSource,
+            activeSession?.observerModel,
+            activeSession?.observerProvider,
+            getLastSessionHostCwd(activeSession),
+            claudeProfile,
+          );
+    if (selection.capBlocked) throw new Error('CMEM credits are exhausted and the configured fallback is unavailable');
     const activeModelId = activeSession?.currentProvider ? activeSession.lastModelId : undefined;
+    return { selection, activeModelId };
+  }
+
+  /** TITANS: one conversation-observation request (worker/conversation-observation.ts). */
+  private observeConversation = async (input: ConversationObserverInput): Promise<ConversationObserverReply> => {
+    const { selection, activeModelId } = this.selectStandaloneProvider(input);
+    try {
+      switch (selection.provider) {
+        case 'codex':
+          if (!this.codexAgent) throw new Error('Codex provider is not available');
+          return await this.codexAgent.observeConversation(
+            input, activeModelId === 'codex-default' ? undefined : activeModelId,
+          );
+        case 'gemini':
+          return await this.geminiAgent.observeConversation(input, activeModelId);
+        case 'openrouter':
+          return await this.openRouterAgent.observeConversation(input, activeModelId);
+        case 'openai-compatible':
+          if (!this.openAICompatAgent) throw new Error('OpenAI-compatible provider is not available');
+          return await this.openAICompatAgent.observeConversation(input, activeModelId);
+        default:
+          return await this.sdkAgent.observeConversation(input, activeModelId);
+      }
+    } catch (error) {
+      if (selection.provider === 'openrouter') {
+        recordCmemFallbackIfEligible(error, selection.gatewayProbeClaimId);
+      }
+      throw error;
+    } finally {
+      releaseCmemGatewayProbe(selection.gatewayProbeClaimId);
+    }
+  };
+
+  private formatTelegramWrapup = async (input: TelegramWrapupFormatterInput): Promise<string> => {
+    const { selection, activeModelId } = this.selectStandaloneProvider(input);
 
     try {
       switch (selection.provider) {
@@ -191,12 +296,31 @@ export class SessionRoutes extends BaseRouteHandler {
   public resumePendingSessions(source: string, includeOperatorOnly: boolean = false): number {
     let sessionIds = this.sessionManager.getResumableSessionIds(includeOperatorOnly);
     if (!includeOperatorOnly && sessionIds.length > 0) {
-      const provider = getSelectedProvider();
-      const cooldown = getQuotaCooldown(provider);
-      if (cooldown && cooldownAppliesToCurrentAccount(cooldown)) {
-        if (isQuotaCooldownActive(provider)) return 0;
-        sessionIds = sessionIds.slice(0, 1);
-      }
+      // Each session is paced on the provider its own source dispatches to.
+      const probed = new Set<string>();
+      sessionIds = sessionIds.filter(sessionDbId => {
+        const session = this.sessionManager.getSession(sessionDbId);
+        const hostCwd = getLastSessionHostCwd(session);
+        const claudeProfile = session ? sessionObserverProfileKey(session) : undefined;
+        const scopeContext: ProviderScopeContext = {
+          ...(session?.observerModel ? { sessionModel: session.observerModel } : {}),
+          ...(session?.observerProvider ? { sessionProvider: session.observerProvider } : {}),
+          ...(hostCwd ? { hostCwd } : {}),
+          ...(claudeProfile ? { claudeProfile } : {}),
+        };
+        const provider = claudeProfile === undefined
+          ? getSelectedProvider(session?.platformSource, session?.observerModel, session?.observerProvider, hostCwd)
+          : getSelectedProvider(session?.platformSource, session?.observerModel, session?.observerProvider, hostCwd, claudeProfile);
+        const cooldown = getQuotaCooldown(provider, scopeContext);
+        // The quota-fallback credential serves while the primary one is held, so it paces nothing.
+        if (!cooldown || !cooldownAppliesToCurrentAccount(cooldown, scopeContext)
+          || (provider === 'claude' && claudeQuotaStandIn())) return true;
+        if (isQuotaCooldownActive(provider, undefined, undefined, scopeContext)) return false;
+        const probeKey = `${provider}::${cooldown.scope ?? ''}`;
+        if (probed.has(probeKey)) return false;
+        probed.add(probeKey);
+        return true;
+      });
     }
     for (const sessionDbId of sessionIds) {
       void this.ensureGeneratorRunning(sessionDbId, source).catch((error: unknown) => {
@@ -205,6 +329,10 @@ export class SessionRoutes extends BaseRouteHandler {
       });
     }
     return sessionIds.length;
+  }
+
+  public hasPendingGeneratorStart(sessionDbId: number): boolean {
+    return this.ensureGeneratorLocks.has(sessionDbId);
   }
 
   public ensureGeneratorRunning(sessionDbId: number, source: string): Promise<void> {
@@ -235,9 +363,43 @@ export class SessionRoutes extends BaseRouteHandler {
     return tail;
   }
 
+  private discardOnProviderHold(
+    session: NonNullable<ReturnType<typeof this.sessionManager.getSession>>,
+    reason: 'auth' | 'quota',
+  ): void {
+    this.sessionManager.discardBufferedWork(session.sessionDbId);
+    session.pendingAgentId = null;
+    session.pendingAgentType = null;
+    session.paidSendBudget = undefined;
+    session.pausedReason = reason;
+  }
+
+  /** A deferred retry found nothing left to do after SessionEnd: complete the session (#6892). */
+  private async completeIdleDeferredSessionEnd(sessionDbId: number, source: string): Promise<void> {
+    if (!this.sessionManager.takeIdleDeferredSessionEnd?.(sessionDbId)) return;
+    logger.debug('SESSION', 'Completing a session whose SessionEnd waited on work that is now gone', { sessionId: sessionDbId, source });
+    await this.completionHandler.finalizeSession(sessionDbId);
+  }
+
   private async ensureGeneratorRunningLocked(sessionDbId: number, source: string): Promise<void> {
     const session = this.sessionManager.getSession(sessionDbId);
     if (!session) return;
+
+    if (!isObserverCaptureEnabled(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))) {
+      // A request already in flight still needs its claimed messages to join
+      // file evidence when the response returns. Drop only work that has not
+      // been handed to a provider.
+      const discarded = this.sessionManager.getMessageBuffer().clearUnclaimed(sessionDbId);
+      if (discarded > 0) {
+        logger.info('SESSION', 'Observer capture disabled; discarding buffered work without starting a provider', {
+          sessionId: sessionDbId,
+          source,
+          discarded,
+        });
+      }
+      await this.completeIdleDeferredSessionEnd(sessionDbId, source);
+      return;
+    }
 
     // Nothing is buffered, so a generator would only open with its INIT turn
     // and idle out: one paid request per user prompt, including prompts that
@@ -250,13 +412,36 @@ export class SessionRoutes extends BaseRouteHandler {
     // buffered there is nothing to resume.
     if (this.sessionManager.getMessageBuffer().getPendingCount(sessionDbId) === 0) {
       logger.debug('SESSION', 'Skipping generator start with an empty queue', { sessionId: sessionDbId, source });
+      await this.completeIdleDeferredSessionEnd(sessionDbId, source);
       return;
     }
 
     // The claiming variant: this path is about to SEND, so it must take the
     // single gateway re-probe rather than merely reading the clock.
-    const selection = selectProviderForGenerator();
+    const claudeProfile = sessionObserverProfileKey(session);
+    const selection = claudeProfile === undefined
+      ? selectProviderForGenerator(
+          session.platformSource,
+          session.observerModel,
+          session.observerProvider,
+          getLastSessionHostCwd(session),
+        )
+      : selectProviderForGenerator(
+          session.platformSource,
+          session.observerModel,
+          session.observerProvider,
+          getLastSessionHostCwd(session),
+          claudeProfile,
+        );
     const selectedProvider = selection.provider;
+    if (selection.capBlocked || (source === 'cmem-cap-fallback' && selectedProvider === 'openrouter')) {
+      releaseCmemGatewayProbe(selection.gatewayProbeClaimId);
+      if (!session.generatorPromise) {
+        this.discardOnProviderHold(session, 'quota');
+      }
+      logger.warn('SESSION', 'CMEM credits exhausted and no local provider can take this work', { sessionId: sessionDbId });
+      return;
+    }
 
     if (!session.generatorPromise) {
       // Overflow breaker (#3800). Recycling twice without producing a
@@ -296,7 +481,7 @@ export class SessionRoutes extends BaseRouteHandler {
           }
 
           try {
-            const resolvedPath = findClaudeExecutable('SDK');
+            const resolvedPath = await findClaudeExecutable('SDK');
             // A spawn failure recorded the executable it could not launch (a
             // .cmd/.bat shim passes discovery but not the SDK's spawn). While
             // discovery still resolves that same, unchanged file, a start would
@@ -381,9 +566,10 @@ export class SessionRoutes extends BaseRouteHandler {
     // because the idle monitor only runs once the generator loop is
     // consuming messages. Abort the parked wait and restart with the new
     // provider immediately instead of leaving it stuck. A generator that HAS
-    // acquired its slot (mid-response) is left alone — falls through to the
-    // log-only "switch after it finishes" path below, unchanged.
-    if (session.currentProvider && session.currentProvider !== selectedProvider && isSessionParkedForSlot(sessionDbId)) {
+    // acquired its slot (mid-response) is not aborted here — it switches at
+    // its next message boundary (see below).
+    const providerChanged = Boolean(session.currentProvider && session.currentProvider !== selectedProvider);
+    if (providerChanged && isSessionParkedForSlot(sessionDbId)) {
       // Defensive re-guard: `session` is already narrowed non-null by the
       // early return above, but this branch spans a 3-operand `&&` plus a
       // trailing function call before any property access — re-asserting
@@ -412,17 +598,21 @@ export class SessionRoutes extends BaseRouteHandler {
     // keep the gateway re-probe it claimed on the way in.
     releaseCmemGatewayProbe(selection.gatewayProbeClaimId);
 
-    if (session.currentProvider && session.currentProvider !== selectedProvider) {
-      logger.info('SESSION', `Provider changed, will switch after current generator finishes`, {
+    // A running generator in an active session never idles out, so it ends at
+    // its next message boundary and the runner resumes on the selected
+    // provider (#4846). Not when dispatch routes around the provider this
+    // generator runs on: it is that provider's probe, or its own failure moves
+    // the work to the fallback, so a switch would only restart a healthy run.
+    const switchNeeded = providerChanged && (selection.fallbackFrom ?? null) !== session.currentProvider;
+    if (switchNeeded && !session.providerSwitchPending) {
+      logger.info('SESSION', 'Provider changed, will switch at the next message boundary', {
         sessionId: sessionDbId,
         currentProvider: session.currentProvider,
         selectedProvider,
         historyLength: session.conversationHistory.length
       });
-      // Let current generator finish naturally, next one will use new provider.
-      // The buffered queue carries over; the next generator opens a new
-      // generation seeded from this session's memory (#3800, #3479).
     }
+    session.providerSwitchPending = switchNeeded;
   }
 
   /**
@@ -463,6 +653,9 @@ export class SessionRoutes extends BaseRouteHandler {
         const codexStatus = getDependencyStatus('codex_cli');
         if (codexStatus && isDependencyStatusInCooldown(codexStatus, CODEX_CLI_SETUP_RECHECK_COOLDOWN_MS)) {
           releaseCmemGatewayProbe(gatewayProbeClaimId);
+          if (codexStatus.loginRequired) {
+            this.discardOnProviderHold(session, 'auth');
+          }
           logger.warn('SESSION', 'Skipping Codex generator start until setup is repaired', {
             sessionId: sessionDbId,
             source,
@@ -481,11 +674,30 @@ export class SessionRoutes extends BaseRouteHandler {
       // Claim the probe rather than merely reading the clock: every live session
       // sees the window elapse at the same instant, so a bare check would let
       // them all through together.
-      const admission = tryAdmitQuotaProbe(selectedProvider);
-      if (!admission.admitted) {
+      const hostCwd = getLastSessionHostCwd(session);
+      const claudeProfile = sessionObserverProfileKey(session);
+      const scopeContext: ProviderScopeContext = {
+        ...(session.observerModel ? { sessionModel: session.observerModel } : {}),
+        ...(session.observerProvider ? { sessionProvider: session.observerProvider } : {}),
+        ...(hostCwd ? { hostCwd } : {}),
+        ...(claudeProfile ? { claudeProfile } : {}),
+      };
+      const admission = tryAdmitQuotaProbe(selectedProvider, undefined, scopeContext);
+      // The primary Claude credential is held: run on the quota-fallback one
+      // (dispatch logs the switch). No probe claim is taken; the primary's own
+      // probe still runs when its window elapses.
+      const standIn = !admission.admitted && selectedProvider === 'claude' ? claudeQuotaStandIn() : null;
+      session.claudeAuthOverride = standIn;
+      if (!admission.admitted && !standIn) {
         // This run is not starting, so it must not hold the gateway re-probe.
         releaseCmemGatewayProbe(gatewayProbeClaimId);
-        const cooldown = getQuotaCooldown(selectedProvider);
+        const cooldown = getQuotaCooldown(selectedProvider, scopeContext);
+        // A quota/auth outage must not turn later hooks into a backlog. A
+        // short rate limit may retain the bounded live buffer; spent quota
+        // and refused credentials skip it, including legacy paused work.
+        if (cooldown?.window !== 'rate_limit') {
+          this.discardOnProviderHold(session, cooldown?.cause === 'auth' ? 'auth' : 'quota');
+        }
         logger.warn('SESSION', 'Skipping generator start while the provider cooldown is active', {
           sessionId: sessionDbId,
           source,
@@ -516,6 +728,7 @@ export class SessionRoutes extends BaseRouteHandler {
         return;
       }
       this.applyQuotaFallbackModel(session, selectedProvider, fallbackFrom);
+      session.fallbackFrom = fallbackFrom;
       // The claim travels with the run that took it: only that run may release
       // it, or an earlier generator's exit would clear a later session's probe.
       await this.startGeneratorWithProvider(
@@ -557,34 +770,44 @@ export class SessionRoutes extends BaseRouteHandler {
   setupRoutes(app: express.Application): void {
     // Operator repair route: it starts generators and retries auth/transport
     // pauses that the automatic sweep leaves alone, so it is localhost-only
-    // like the other admin routes.
+    // like the other admin routes. The origin guard keeps a browser page on
+    // another local port from triggering those unpaced paid retries; the
+    // Origin-less script callers keep working.
     app.post(
       '/api/processing',
       requireLocalhost,
+      rejectForeignLoopbackBrowserWrite,
       validateBody(SessionRoutes.processingSchema),
       this.handleProcessing.bind(this)
     );
     // Read-only admission probe: older workers must not silently ignore nativePromptId.
     app.get('/api/sessions/native-prompt-capability', (_req: Request, res: Response) => {
-      res.json({ nativePromptId: 1 });
+      // `dynamicRules` appears only while the person has it on, so a host that
+      // cannot read the settings asks for no rules, and sends no prompt, otherwise.
+      const sendsRules = parseRulesInjectMode(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_RULES_INJECT_MODE) === 'smart';
+      res.json({ nativePromptId: 1, ...(sendsRules ? { dynamicRules: 1 } : {}) });
     });
     app.post(
       '/api/sessions/init',
+      rejectForeignLoopbackBrowserWrite,
       validateBody(SessionRoutes.sessionInitByClaudeIdSchema),
       this.handleSessionInitByClaudeId.bind(this)
     );
     app.post(
       '/api/sessions/observations',
+      rejectForeignLoopbackBrowserWrite,
       validateBody(SessionRoutes.observationsByClaudeIdSchema),
       this.handleObservationsByClaudeId.bind(this)
     );
     app.post(
       '/api/sessions/summarize',
+      rejectForeignLoopbackBrowserWrite,
       validateBody(SessionRoutes.summarizeByClaudeIdSchema),
       this.handleSummarizeByClaudeId.bind(this)
     );
     app.post(
       '/api/sessions/session-end',
+      rejectForeignLoopbackBrowserWrite,
       validateBody(SessionRoutes.sessionEndSchema),
       this.handleSessionEnd.bind(this)
     );
@@ -608,6 +831,42 @@ export class SessionRoutes extends BaseRouteHandler {
     });
   });
 
+  /**
+   * The event's source time (eventOccurredAtEpochMs on init and observation
+   * bodies). A caller that sends none is a live host posting as events happen
+   * (= now), like enqueuedAtEpochMs. Null, which the transcript watcher sends
+   * for a line without a timestamp, means unknown and proves nothing.
+   */
+  private static eventOccurredAtFromBody(body: Record<string, unknown>): number | null {
+    const value = body.eventOccurredAtEpochMs;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    return value === undefined ? Date.now() : null;
+  }
+
+  /**
+   * The per-session account marker (#6996), sent only by our own hooks.
+   * undefined = omitted (keep the session's current/worker-wide account),
+   * null = the default profile.
+   */
+  private static observerClaudeConfigDirFromBody(body: Record<string, unknown>): string | null | undefined {
+    const value = body.observerClaudeConfigDir;
+    if (value === null) return null;
+    if (typeof value === 'string') return value.trim() ? value : null;
+    return undefined;
+  }
+
+  /**
+   * The project's mode for this prompt. A hook that read `.claude-mem.json`
+   * sends `projectMode` (a mode id, or null for none). An older hook sends
+   * nothing, so the worker reads the file from the request's `cwd` itself.
+   */
+  private static projectModeFromBody(body: Record<string, unknown>): string | undefined {
+    const value = body.projectMode;
+    if (typeof value === 'string') return isValidModeId(value) ? value : undefined;
+    if (value === null) return undefined;
+    return readProjectModeId(typeof body.cwd === 'string' ? body.cwd : undefined);
+  }
+
   private static readonly sessionInitByClaudeIdSchema = z.object({
     contentSessionId: z.string().min(1),
     project: z.string().optional(),
@@ -619,11 +878,27 @@ export class SessionRoutes extends BaseRouteHandler {
     // The checkout `project` was resolved from, and how (gate P1-2).
     cwd: z.string().optional(),
     projectKeySource: z.string().optional(),
+    // Endpoint-ready observer model id from the host's session-init. `.catch`
+    // drops a malformed value instead of failing the prompt on safeParse:
+    // validateBody would otherwise turn it into a 400 before this handler runs.
+    observerModel: z.string().min(1).max(200).refine(value => value.trim().length > 0).optional().catch(undefined),
+    // The host provider id that selected observerModel: a map key for the
+    // session's endpoints, never a model name. Same drop-don't-fail rule; it
+    // must also be a single token (no whitespace or control characters).
+    observerProvider: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\s\x00-\x1f\x7f]/.test(value)).optional().catch(undefined),
+    observerClaudeConfigDir: z.string().min(1).max(4096).nullable().optional(),
+    // The mode the project picked in .claude-mem.json, read by the hook; null
+    // means the project picked none. Same drop-don't-fail rule.
+    projectMode: z.string().max(128).nullable().optional().catch(undefined),
+    // The hook can show the person a line, so this is the moment to ask about a new app.
+    canNotify: z.boolean().optional().catch(undefined),
   }).passthrough();
 
   private static readonly observationsByClaudeIdSchema = z.object({
     contentSessionId: z.string().min(1),
     tool_name: z.string().min(1),
+    native_tool_name: z.string().min(1).optional(),
+    mcp_tool_name: z.string().min(1).optional(),
     tool_input: z.unknown().optional(),
     tool_response: z.unknown().optional(),
     cwd: z.string().optional(),
@@ -632,6 +907,7 @@ export class SessionRoutes extends BaseRouteHandler {
     platformSource: z.string().optional(),
     tool_use_id: z.string().optional(),
     toolUseId: z.string().optional(),
+    observerClaudeConfigDir: z.string().min(1).max(4096).nullable().optional(),
     // Receipt join keys (frozen 2026-09-06). Pure pass-through onto tool_uses;
     // Claude-Mem never derives them and stores no cost field of its own.
     or_generation_id: z.string().optional(),
@@ -647,6 +923,7 @@ export class SessionRoutes extends BaseRouteHandler {
     platformSource: z.string().optional(),
     observedModel: z.string().min(1).max(200).optional(),
     observedBilling: z.string().min(1).max(40).optional(),
+    observerClaudeConfigDir: z.string().min(1).max(4096).nullable().optional(),
     // The checkout, from hosts that cannot check exclusions themselves.
     cwd: z.string().optional(),
   }).passthrough();
@@ -662,6 +939,8 @@ export class SessionRoutes extends BaseRouteHandler {
     const {
       contentSessionId,
       tool_name,
+      native_tool_name,
+      mcp_tool_name,
       tool_input,
       tool_response,
       cwd,
@@ -679,15 +958,26 @@ export class SessionRoutes extends BaseRouteHandler {
     const result = await ingestObservation({
       contentSessionId,
       toolName: tool_name,
+      observerClaudeConfigDir: SessionRoutes.observerClaudeConfigDirFromBody(req.body),
+      nativeToolName: native_tool_name,
+      mcpToolName: mcp_tool_name,
       toolInput: tool_input,
       toolResponse: tool_response,
       cwd,
       platformSource,
+      telemetryPlatformSource: typeof req.body.telemetryPlatformSource === 'string'
+        ? req.body.telemetryPlatformSource : SessionRoutes.rawPlatformSourceFromRequest(req) ?? 'unknown',
+      enqueuedAtEpochMs: typeof req.body.enqueuedAtEpochMs === 'number' ? req.body.enqueuedAtEpochMs : undefined,
+      telemetryToolEpochMs: typeof req.body.telemetryToolEpochMs === 'number' ? req.body.telemetryToolEpochMs : undefined,
+      eventOccurredAtEpochMs: SessionRoutes.eventOccurredAtFromBody(req.body),
       agentId,
       agentType,
       toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
       orGenerationId: typeof or_generation_id === 'string' ? or_generation_id : (typeof orGenerationId === 'string' ? orGenerationId : undefined),
       orSessionId: typeof or_session_id === 'string' ? or_session_id : (typeof orSessionId === 'string' ? orSessionId : undefined),
+      // Branch-scoped memory; ingest validates both.
+      branch: req.body.branch,
+      commitSha: req.body.commitSha,
     });
 
     if (!result.ok) {
@@ -709,10 +999,17 @@ export class SessionRoutes extends BaseRouteHandler {
       contentSessionId,
       platformSource: this.getPlatformSourceFromRequest(req),
       lastAssistantMessage: last_assistant_message,
+      // The optional evidence cannot make an otherwise valid summary fail.
+      transcriptTurn: req.body.transcriptTurn && req.socket && isTrustedMediaRead(req)
+        ? transcriptTurnSchema.safeParse(req.body.transcriptTurn).data : undefined,
+      enqueuedAtEpochMs: typeof req.body.enqueuedAtEpochMs === 'number' ? req.body.enqueuedAtEpochMs : undefined,
       agentId,
       observedModel,
       observedBilling,
+      observerClaudeConfigDir: SessionRoutes.observerClaudeConfigDirFromBody(req.body),
       cwd,
+      branch: req.body.branch,
+      commitSha: req.body.commitSha,
     }, this.ingestDeps());
 
     if (outcome.status === 'unknown_session') {
@@ -740,16 +1037,32 @@ export class SessionRoutes extends BaseRouteHandler {
       sessionManager: this.sessionManager,
       dbManager: this.dbManager,
       eventBroadcaster: this.eventBroadcaster,
+      completionHandler: this.completionHandler,
+      hasPendingGeneratorStart: (sessionDbId) => this.hasPendingGeneratorStart(sessionDbId),
       ensureGeneratorRunning: (sessionDbId, source) => this.ensureGeneratorRunning(sessionDbId, source),
     };
   }
 
   private handleSessionInitByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
-    const { contentSessionId } = req.body;
+    const { contentSessionId, observerModel, observerProvider } = req.body;
+    // #6996: remember this session's own account before any prompt gate can
+    // return, so its first observation/summary bills the same login. A session
+    // that already exists (retry, duplicate) is updated on the live object.
+    // With the opt-in off the marker is dropped here, as ingest drops it.
+    const observerClaudeConfigDir = observerUsesSessionAccount(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))
+      ? normalizeSessionObserverConfigDir(SessionRoutes.observerClaudeConfigDirFromBody(req.body))
+      : undefined;
+    const projectMode = SessionRoutes.projectModeFromBody(req.body);
 
     const rawPrompt = typeof req.body.prompt === 'string' ? req.body.prompt : undefined;
     const platformSource = this.getPlatformSourceFromRequest(req);
     const customTitle = req.body.customTitle || undefined;
+    // The model and provider are one host choice, even though they arrive as
+    // two fields: a provider selects the map entry that translates the model.
+    // A provider without a model is a missed model read and changes nothing;
+    // a model without a provider only drops the old provider when the model
+    // changed, so an unchanged id keeps the map that already translates it.
+    const hasObserverModel = typeof observerModel === 'string' && observerModel.trim().length > 0;
 
     if (rawPrompt && isInternalProtocolPayload(rawPrompt)) {
       logger.debug('HTTP', 'session-init: skipping internal protocol payload before session creation', { contentSessionId });
@@ -761,6 +1074,14 @@ export class SessionRoutes extends BaseRouteHandler {
     // suggestions) arrive like a user turn; Codex only (see the hook handler).
     if (rawPrompt && platformSource === 'codex' && isCodexInternalPrompt(rawPrompt)) {
       logger.debug('HTTP', 'session-init: skipping a Codex internal helper prompt before session creation', { contentSessionId });
+      res.json({ skipped: true, reason: 'internal_system_prompt' });
+      return;
+    }
+
+    // Grok Bot's own research sub-agent briefings arrive like a user turn;
+    // Grok Bot only (see the hook handler, #4811).
+    if (rawPrompt && platformSource === 'grok-bot' && isGrokBotInternalPrompt(rawPrompt)) {
+      logger.debug('HTTP', 'session-init: skipping a Grok Bot internal helper prompt before session creation', { contentSessionId });
       res.json({ skipped: true, reason: 'internal_system_prompt' });
       return;
     }
@@ -793,7 +1114,10 @@ export class SessionRoutes extends BaseRouteHandler {
       });
     }
 
-    let prompt = rawPrompt || MEDIA_PROMPT_PLACEHOLDER;
+    // Strip tagged private sections before any length cap: cutting first
+    // could sever a </private> closer and leave the rest of the block visible
+    // to storage (the stripper keeps unbalanced tags verbatim by design).
+    let prompt = stripMemoryTags(rawPrompt || MEDIA_PROMPT_PLACEHOLDER);
 
     const promptByteLength = Buffer.byteLength(prompt, 'utf8');
     if (promptByteLength > MAX_USER_PROMPT_BYTES) {
@@ -820,7 +1144,22 @@ export class SessionRoutes extends BaseRouteHandler {
 
     const store = this.dbManager.getSessionStore();
 
-    const sessionDbId = store.createSDKSession(contentSessionId, project, prompt, customTitle, platformSource);
+    // A prompt in a deleted session counts as new work only when its source
+    // time (the hook's clock, a transcript line's timestamp) is after the deletion.
+    const eventOccurredAtEpochMs = SessionRoutes.eventOccurredAtFromBody(req.body);
+    let sessionDbId: number;
+    try {
+      sessionDbId = store.createSDKSession(contentSessionId, project, prompt, customTitle, platformSource, eventOccurredAtEpochMs);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'session_deleted') {
+        logDeletedSessionSkip('a user prompt', 'not_newer_than_deletion', platformSource, contentSessionId, {
+          eventOccurredAtEpochMs,
+        });
+        res.json({ skipped: true, reason: 'session_deleted' });
+        return;
+      }
+      throw error;
+    }
 
     // The checkout `project` was resolved from, and how it was derived, so a
     // session that never reports an observation still leaves evidence for
@@ -828,6 +1167,11 @@ export class SessionRoutes extends BaseRouteHandler {
     // anything: the next observation's ingest records the checkout itself.
     if (checkoutCwd.trim() && isProjectKeySource(projectKeySource)) {
       store.setSessionCwd(sessionDbId, checkoutCwd, projectKeySource);
+    }
+
+    const existingSession = this.sessionManager.getSession(sessionDbId);
+    if (existingSession && observerClaudeConfigDir !== undefined) {
+      existingSession.observerClaudeConfigDir = observerClaudeConfigDir;
     }
 
     const dbSession = store.getSessionById(sessionDbId);
@@ -847,17 +1191,32 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     const cleanedPrompt = stripMemoryTags(prompt);
+    const telemetryAttribution = {
+      contentSessionId,
+      enqueuedAtEpochMs: typeof req.body.telemetryPromptEpochMs === 'number' ? req.body.telemetryPromptEpochMs : undefined,
+      platformSource: typeof req.body.telemetryPlatformSource === 'string'
+        ? req.body.telemetryPlatformSource : SessionRoutes.rawPlatformSourceFromRequest(req),
+      agentId: typeof req.body.agentId === 'string' ? req.body.agentId : undefined,
+      agentType: typeof req.body.agentType === 'string' ? req.body.agentType : undefined,
+    };
 
     if (!cleanedPrompt || cleanedPrompt.trim() === '') {
+      // v77: anchor the private turn so tool uses during it resolve to it and
+      // are suppressed (PrivacyCheckValidator's entirely-private branch), and
+      // so the next public turn is numbered after it. The anchor holds no
+      // text: user_prompts — and every reader of it, from Cloud Sync's drain
+      // to /api/prompts and My Work — never sees a private turn.
+      const anchoredPromptNumber = store.savePrivatePromptTurn(contentSessionId, sessionDbId, eventOccurredAtEpochMs);
+      recordWorkStatePrivacy(store.db, telemetryAttribution, true);
       logger.debug('HOOK', 'Session init - prompt entirely private', {
         sessionId: sessionDbId,
-        promptNumber,
+        promptNumber: anchoredPromptNumber,
         originalLength: prompt.length
       });
 
       res.json({
         sessionDbId,
-        promptNumber,
+        promptNumber: anchoredPromptNumber,
         skipped: true,
         reason: 'private'
       });
@@ -884,17 +1243,55 @@ export class SessionRoutes extends BaseRouteHandler {
     }
     // Legacy callers retain same-text retry protection. Native IDs distinguish
     // intentional repeated prompts without delaying the user's next turn.
-    const duplicatePrompt = nativeAnchor
+    let duplicatePrompt = nativeAnchor
       ? (nativeAnchor.duplicate ? { id: nativeAnchor.id, prompt_number: nativeAnchor.promptNumber } : undefined)
       : store.findRecentDuplicateUserPrompt(contentSessionId, cleanedPrompt, USER_PROMPT_DEDUPE_WINDOW_MS, sessionDbId);
+    // A public re-ask that repeats an earlier prompt's text would collapse
+    // onto that older row, and when a private turn came in between, its tool
+    // uses would then resolve to that newer private-turn anchor and be
+    // suppressed. When the re-ask's own source time — the same clock the
+    // work-state recorder trusts for coverage boundaries — is strictly newer
+    // than everything already recorded for the session (the newest public row
+    // and every anchor), it is a genuine new turn: save it as one. A retry
+    // carries its original time — not strictly newer than the boundary the
+    // re-ask itself set — and an untimed re-ask cannot prove newness, so both
+    // stay deduped and the anchor's suppression holds. With no private turn
+    // after the duplicated row, legacy same-text retry protection is unchanged.
+    if (!nativeAnchor && duplicatePrompt
+      && store.hasPrivatePromptTurnAfter(sessionDbId, duplicatePrompt.prompt_number)) {
+      const reaskAt = telemetryAttribution.enqueuedAtEpochMs;
+      const boundaryAt = store.latestPromptTurnBoundaryAt(sessionDbId);
+      if (typeof reaskAt === 'number' && Number.isFinite(reaskAt) && boundaryAt !== null
+        && reaskAt > boundaryAt) {
+        duplicatePrompt = undefined;
+      }
+    }
+
+    // A newer public submission reopens coverage even if its text reuses a row.
+    // The recorder rejects missing/old timestamps and preserves newer boundaries.
+    recordWorkStatePrivacy(store.db, telemetryAttribution, false);
 
     if (duplicatePrompt) {
       const activeSession = this.sessionManager.getSession(sessionDbId);
+      // A retry still carries the host's current observer model, but only the
+      // live turn or a newer durable turn may refresh the live selection. An
+      // older retry (or one without a model) must not clear a newer prompt's
+      // choice. The prompt stays skipped either way (no new paid send).
+      const refreshObserverModel = hasObserverModel && activeSession !== undefined
+        && (activeSession.lastPromptNumber === duplicatePrompt.prompt_number
+          || activeSession.lastPromptNumber < duplicatePrompt.prompt_number);
+      // A retry refreshes the pair like the accepted path: an unchanged model
+      // keeps its provider, a new model carries its own provider or none.
+      if (refreshObserverModel) applyObserverSelection(activeSession, observerModel, observerProvider);
       // The durable claim can survive an initialization failure. Repair only
       // a stale live native turn; cold sessions remain lazy and older retries
       // must never replace a newer prompt's context.
       if (nativeAnchor && activeSession && activeSession.lastPromptNumber < duplicatePrompt.prompt_number) {
-        this.sessionManager.initializeSession(sessionDbId, sdkPrompt, duplicatePrompt.prompt_number, project);
+        const repairedSession = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, duplicatePrompt.prompt_number, project);
+        // The repaired session is a different object: apply the pair only in
+        // the repair case. An unchanged model keeps its provider; a new one
+        // never outlives it.
+        applyObserverSelection(repairedSession, observerModel, observerProvider);
       }
       const contextInjected = activeSession !== undefined;
       logger.debug('SESSION', 'Duplicate user prompt skipped', {
@@ -934,8 +1331,18 @@ export class SessionRoutes extends BaseRouteHandler {
       savedUserPromptId = nativeAnchor.id;
     } else {
       store.reopenCompletedSession(sessionDbId);
-      savedUserPromptId = store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId);
+      savedUserPromptId = store.saveUserPrompt(
+        contentSessionId, promptNumber, cleanedPrompt, sessionDbId, undefined, undefined, undefined,
+        telemetryAttribution.agentId ?? MAIN_THREAD_AGENT_ID,
+      );
     }
+
+    recordWorkStatePrompt(store.db, telemetryAttribution, savedUserPromptId);
+
+    // Layer 3: the turn's full words (user_prompts keeps a shortened copy).
+    keepTurnTranscript(store.db, SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH), {
+      sessionDbId, promptNumber, role: 'user', text: cleanedPrompt,
+    });
 
     // Fire-and-forget cloud sync nudge, beside the write itself so every
     // saved prompt nudges — including cursor sessions, which skip the
@@ -950,14 +1357,30 @@ export class SessionRoutes extends BaseRouteHandler {
       contextInjected
     });
 
-    if (platformSource !== 'cursor') {
-      const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+    const observerSession = platformSource === 'cursor'
+      ? undefined
+      : this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+    if (observerSession) {
+      if (observerClaudeConfigDir !== undefined) {
+        observerSession.observerClaudeConfigDir = observerClaudeConfigDir;
+      }
+      // Only a prompt that carried a model changes the choice: the host's model read is best-effort (V2 gives it
+      // 250 ms), so a prompt without one is a missed read, not a session that went back to the configured model.
+      // A provider is stored only with the model that arrived with it: an
+      // unchanged model keeps the provider that already translates it, a new
+      // model carries its own provider or none.
+      applyObserverSelection(observerSession, observerModel, observerProvider);
+      // Each prompt re-reads .claude-mem.json, so editing or removing the file
+      // takes effect on the next prompt, at the generator's next boundary.
+      this.sessionManager.setSessionMode(sessionDbId, projectMode, 'project');
+    }
 
-      // The row this request saved, by id. A newest-by-timestamp lookup can
-      // return a neighbouring turn saved in the same millisecond.
-      const savedUserPrompt = store.getUserPromptById(savedUserPromptId);
+    // The row this request saved, by id. A newest-by-timestamp lookup can
+    // return a neighbouring turn saved in the same millisecond.
+    const savedUserPrompt = store.getUserPromptById(savedUserPromptId);
 
-      if (savedUserPrompt) {
+    if (savedUserPrompt) {
+      if (observerSession) {
         this.eventBroadcaster.broadcastNewPrompt({
           id: savedUserPrompt.id,
           content_session_id: savedUserPrompt.content_session_id,
@@ -967,43 +1390,28 @@ export class SessionRoutes extends BaseRouteHandler {
           prompt_text: savedUserPrompt.prompt_text,
           created_at_epoch: savedUserPrompt.created_at_epoch
         });
-
-        const chromaStart = Date.now();
-        const promptText = savedUserPrompt.prompt_text;
-        this.dbManager.getChromaSync()?.syncUserPrompt(
-          savedUserPrompt.id,
-          savedUserPrompt.memory_session_id,
-          savedUserPrompt.project,
-          promptText,
-          savedUserPrompt.prompt_number,
-          savedUserPrompt.created_at_epoch,
-          savedUserPrompt.platform_source
-        ).then(() => {
-          const chromaDuration = Date.now() - chromaStart;
-          const truncatedPrompt = promptText.length > 60
-            ? promptText.substring(0, 60) + '...'
-            : promptText;
-          logger.debug('CHROMA', 'User prompt synced', {
-            promptId: savedUserPrompt.id,
-            duration: `${chromaDuration}ms`,
-            prompt: truncatedPrompt
-          });
-        }).catch((error) => {
-          logger.error('CHROMA', 'User prompt sync failed, continuing without vector search', {
-            promptId: savedUserPrompt.id,
-            prompt: promptText.length > 60 ? promptText.substring(0, 60) + '...' : promptText
-          }, error);
-        });
       }
+    }
 
+    if (observerSession) {
       await this.ensureGeneratorRunning(sessionDbId, 'init');
 
-      this.eventBroadcaster.broadcastSessionStarted(sessionDbId, session.project);
+      this.eventBroadcaster.broadcastSessionStarted(sessionDbId, observerSession.project);
     } else {
       // Cursor creates its observer lazily, but accepted prompts still update an existing session.
       if (this.sessionManager.getSession(sessionDbId)) {
-        this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+        const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+        if (observerClaudeConfigDir !== undefined) {
+          session.observerClaudeConfigDir = observerClaudeConfigDir;
+        }
+        // Same pair rule as the OpenCode branch: an unchanged model keeps its
+        // provider, a new model carries its own provider or none.
+        applyObserverSelection(session, observerModel, observerProvider);
       }
+      // With or without a live session: before one exists the manager
+      // remembers (or forgets) the project's mode for when Cursor's first
+      // observation creates it.
+      this.sessionManager.setSessionMode(sessionDbId, projectMode, 'project');
       logger.debug('HTTP', 'session-init: Skipping SDK agent init for Cursor platform', { sessionDbId, promptNumber });
     }
 
@@ -1015,16 +1423,21 @@ export class SessionRoutes extends BaseRouteHandler {
         store.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId) === promptNumber
         && (this.sessionManager.getSession(sessionDbId)?.lastPromptNumber ?? promptNumber) === promptNumber } : {}),
       contextInjected,
+      ...this.teamAppAsks(req.body.canNotify === true, project),
       status: 'initialized'
     });
   });
 
-  private static readonly SIMPLE_TOOLS = new Set([
-    'Read', 'Glob', 'Grep', 'LS', 'ListMcpResourcesTool'
-  ]);
+  /** Connected apps first used in a folder this install shares with a TeamBrain, each returned once. */
+  private teamAppAsks(canNotify: boolean, project: string): { teamAppAsks?: string[] } {
+    if (!canNotify || !teamBrainConnection(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))) return {};
+    const teamAppAsks = takeTeamAppAsks(project);
+    return teamAppAsks.length > 0 ? { teamAppAsks } : {};
+  }
 
   private async applyTierRouting(session: NonNullable<ReturnType<typeof this.sessionManager.getSession>>): Promise<void> {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    session.simpleTierRun = false;
     if (settings.CLAUDE_MEM_TIER_ROUTING_ENABLED === 'false') {
       session.modelOverride = undefined;
       return;
@@ -1040,9 +1453,7 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     const hasSummarize = pending.some(m => m.message_type === 'summarize');
-    const allSimple = pending.every(m =>
-      m.message_type === 'observation' && m.tool_name && SessionRoutes.SIMPLE_TOOLS.has(m.tool_name)
-    );
+    const allSimple = pending.every(m => isSimpleTierMessage(m.message_type, m.tool_name));
 
     if (hasSummarize) {
       const summaryModel = settings.CLAUDE_MEM_TIER_SUMMARY_MODEL;
@@ -1056,6 +1467,13 @@ export class SessionRoutes extends BaseRouteHandler {
       const simpleModel = settings.CLAUDE_MEM_TIER_SIMPLE_MODEL;
       if (simpleModel) {
         session.modelOverride = simpleModel;
+        // Hold the run to the simple tier only when that tier is a different
+        // model from the one a non-simple message would get; otherwise ending
+        // the run at the next Bash/Edit/summarize only resends the prompt.
+        session.simpleTierRun = !namesSameClaudeModel(
+          resolveTierAlias(simpleModel, settings),
+          resolveTierAlias(settings.CLAUDE_MEM_MODEL, settings),
+        );
         logger.debug('SESSION', `Tier routing: simple model`, {
           sessionId: session.sessionDbId, model: simpleModel
         });
@@ -1081,6 +1499,7 @@ export class SessionRoutes extends BaseRouteHandler {
     const model = (SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_QUOTA_FALLBACK_MODEL ?? '').trim();
     if (!model) return;
     session.modelOverride = model;
+    session.simpleTierRun = false;
     logger.info('SESSION', 'Quota fallback run uses the configured fallback model', {
       sessionId: session.sessionDbId,
       model,

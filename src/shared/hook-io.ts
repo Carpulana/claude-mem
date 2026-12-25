@@ -117,6 +117,17 @@ export class HookStdoutError extends Error {
 }
 
 /**
+ * True when stdout was closed because the session that started the hook is
+ * already gone (EPIPE). Nobody is left to read the output, so this is not a
+ * fatal error.
+ */
+export function isHookStdoutClosed(error: unknown): boolean {
+  if (!(error instanceof HookStdoutError)) return false;
+  const cause = error.cause as { code?: unknown } | undefined;
+  return cause?.code === 'EPIPE';
+}
+
+/**
  * Emit the model-bound payload to stdout. Calls adapter.formatOutput once, then
  * writes either the raw string it returned or a JSON-stringified object. Throws
  * if called twice in the same emitter lifetime (guards against double-emit
@@ -126,18 +137,32 @@ export class HookStdoutError extends Error {
  * Track the write callback so exitGraceful can wait for piped stdout to flush;
  * console.log followed by process.exit can otherwise truncate the payload.
  */
-export function emitModelContext(adapter: PlatformAdapter, result: HookResult): void {
+export interface ModelContextOptions {
+  /** The CLI route, for adapters whose output shape depends on it. */
+  event?: string;
+  /** Stop waiting for the stdout write at this epoch ms; the write then counts as undelivered. */
+  deadlineAt?: number;
+}
+
+export function emitModelContext(adapter: PlatformAdapter, result: HookResult, { event, deadlineAt }: ModelContextOptions = {}): unknown {
   if (moduleHasEmitted) {
     throw new Error('emitModelContext called twice');
   }
-  const output = adapter.formatOutput(result);
+  const output = adapter.formatOutput(result, event);
   if (output === '') {
-    return;
+    return output;
   }
   moduleHasEmitted = true;
   const line = typeof output === 'string' ? output : JSON.stringify(output);
-  pendingModelContext = new Promise<void>((resolve, reject) => {
-    const fail = (error: unknown) => reject(new HookStdoutError(error));
+  // Bound the promise itself so the initial wait and exitGraceful share the
+  // same outcome. A late callback cannot turn a timeout into a delivery.
+  pendingModelContext = new Promise<boolean>((resolve, reject) => {
+    const timer = deadlineAt === undefined ? undefined
+      : setTimeout(() => resolve(false), Math.max(0, deadlineAt - Date.now()));
+    const fail = (error: unknown) => {
+      clearTimeout(timer);
+      reject(new HookStdoutError(error));
+    };
     const onError = (error: Error) => fail(error);
     const removeErrorListener = () => process.stdout.removeListener('error', onError);
     process.stdout.once('error', onError);
@@ -150,7 +175,8 @@ export function emitModelContext(adapter: PlatformAdapter, result: HookResult): 
           setImmediate(removeErrorListener);
         } else {
           removeErrorListener();
-          resolve();
+          clearTimeout(timer);
+          resolve(deadlineAt === undefined || Date.now() < deadlineAt);
         }
       });
     } catch (error) {
@@ -158,10 +184,14 @@ export function emitModelContext(adapter: PlatformAdapter, result: HookResult): 
       fail(error);
     }
   });
+  return output;
 }
 
 let moduleHasEmitted = false;
-let pendingModelContext: Promise<void> = Promise.resolve();
+let pendingModelContext = Promise.resolve(false);
+
+/** True on a completed stdout write. A closed pipe rejects with HookStdoutError. */
+export function waitForModelContext(): Promise<boolean> { return pendingModelContext; }
 
 export interface ExitOptions {
   skipExit?: boolean;
@@ -189,5 +219,5 @@ export async function exitGraceful(options: ExitOptions = {}): Promise<void> {
  */
 export function resetHookIoState(): void {
   moduleHasEmitted = false;
-  pendingModelContext = Promise.resolve();
+  pendingModelContext = Promise.resolve(false);
 }

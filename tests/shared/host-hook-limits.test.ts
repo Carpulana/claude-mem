@@ -4,10 +4,12 @@ import { join } from 'path';
 import { HOOK_TIMEOUTS, hookProcessOverheadMs } from '../../src/shared/hook-constants.js';
 import {
   ANTIGRAVITY_HOOK_TIMEOUT_MS,
+  GEMINI_HOOK_TIMEOUT_MS,
   SESSION_START_HOOK_LIMIT_MS,
   serverSessionStartBudgetMs,
 } from '../../src/shared/host-hook-limits.js';
 import { buildAntigravityHooksConfig } from '../../src/services/integrations/AntigravityCliHooksInstaller.js';
+import { buildGeminiHooks } from '../../src/services/integrations/GeminiHooksInstaller.js';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..');
 const originalPlatform = process.platform;
@@ -18,14 +20,21 @@ function setPlatform(platform: NodeJS.Platform): void {
 
 afterEach(() => setPlatform(originalPlatform));
 
-/** The `timeout` (seconds) of the SessionStart hook whose command runs `hookInvocation`. */
+type RegisteredHook = { command: string; args?: string[]; timeout?: number };
+
+/**
+ * The `timeout` (seconds) of the SessionStart hook that runs `hookInvocation`:
+ * Claude Code hooks are exec form (`args`), Codex hooks are shell strings.
+ */
 function registeredSessionStartTimeoutSeconds(hooksFile: string, hookInvocation: string): number | undefined {
   const parsed = JSON.parse(readFileSync(join(REPO_ROOT, hooksFile), 'utf-8')) as {
-    hooks: Record<string, Array<{ hooks: Array<{ command: string; timeout?: number }> }>>;
+    hooks: Record<string, Array<{ hooks: RegisteredHook[] }>>;
   };
   const entry = parsed.hooks.SessionStart
     .flatMap(group => group.hooks)
-    .find(hook => hook.command.includes(`"$_P/scripts/worker-service.cjs" ${hookInvocation}`));
+    .find(hook => Array.isArray(hook.args)
+      ? hook.args.join(' ') === hookInvocation
+      : hook.command.includes(`"$_P/scripts/worker-service.cjs" ${hookInvocation}`));
   return entry?.timeout;
 }
 
@@ -41,11 +50,21 @@ describe('SESSION_START_HOOK_LIMIT_MS', () => {
     expect(SESSION_START_HOOK_LIMIT_MS['antigravity-cli']).toBe(ANTIGRAVITY_HOOK_TIMEOUT_MS);
     expect(SESSION_START_HOOK_LIMIT_MS.antigravity).toBe(ANTIGRAVITY_HOOK_TIMEOUT_MS);
 
-    // agy reads `timeout` in seconds (#4196); the PreInvocation hook runs `context`.
+    // agy reads `timeout` in seconds (#4196); the SessionStart hook runs `context` (#4911).
     const agyHooks = buildAntigravityHooksConfig('/usr/local/bin/bun', '/opt/plugin/scripts/worker-service.cjs') as Record<string, any>;
-    const contextHook = agyHooks['claude-mem'].PreInvocation[0];
+    const contextHook = agyHooks['claude-mem'].SessionStart[0];
     expect(contextHook.command).toEndWith('hook antigravity-cli context');
     expect(contextHook.timeout).toBe(ANTIGRAVITY_HOOK_TIMEOUT_MS / 1000);
+  });
+
+  it('uses the per-hook timeout the Gemini CLI installer writes', () => {
+    // Gemini CLI reads `timeout` in milliseconds; its SessionStart hook runs `context`.
+    const geminiHooks = buildGeminiHooks('/usr/local/bin/bun', '/opt/plugin/scripts/worker-service.cjs');
+    const contextHook = geminiHooks.SessionStart[0].hooks![0];
+    expect(contextHook.command).toEndWith('hook gemini context');
+    expect(contextHook.timeout).toBe(SESSION_START_HOOK_LIMIT_MS.gemini);
+    expect(SESSION_START_HOOK_LIMIT_MS.gemini).toBe(GEMINI_HOOK_TIMEOUT_MS);
+    for (const rules of Object.values(geminiHooks)) expect(rules[0].hooks![0].timeout).toBe(GEMINI_HOOK_TIMEOUT_MS);
   });
 });
 

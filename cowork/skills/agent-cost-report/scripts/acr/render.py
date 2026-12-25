@@ -41,10 +41,11 @@ def day_label(day, short=False):
 
 
 def date_pill(window, scope):
-    """"Sep 18 – 25, 2026 (PT)"; cross-month "Sep 29 – Oct 2, 2026 (PT)"; one day "Sep 12, 2026 (PT)" (mapping #1)."""
+    """"Sep 18 – 25, 2026 (PT)"; cross-month "Sep 29 – Oct 2, 2026 (PT)"; cross-year "Dec 28, 2026 – Jan 3, 2027 (PT)"; one day "Sep 12, 2026 (PT)" (mapping #1)."""
     if scope.get("kind") == "session" and not window.get("start_pt"): return "one session"
     a = dt.date.fromisoformat(window["start_pt"]); b = dt.date.fromisoformat(window["end_exclusive_pt"]) - dt.timedelta(days=1)
     if a == b: return f"{a:%b} {a.day}, {a.year} (PT)"
+    if a.year != b.year: return f"{a:%b} {a.day}, {a.year} – {b:%b} {b.day}, {b.year} (PT)"
     if a.month == b.month: return f"{a:%b} {a.day} – {b.day}, {b.year} (PT)"
     return f"{a:%b} {a.day} – {b:%b} {b.day}, {b.year} (PT)"
 
@@ -425,7 +426,7 @@ def details(d, open_):
     if b:
         rows = [(esc(p["key"]), esc(p["name"]), p["count"], ("incidents × recipients: %s × %s" % (p.get("incidents", 0), p.get("recipients", 0))) if p["key"] == "P9_bad_outbound" else usd2(p["low_usd"] or 0),
                  "—" if p["high_usd"] is None else usd2(p["high_usd"]), f'{p.get("alex_minutes") or 0:g}', p["unmeasured_n"], esc(p.get("detection", "H")), esc(p["failure_type"] or "—"), esc(p["placement"]), esc(p["count_basis"])) for p in b["patterns"]]
-        out.append("<h4>Behavior patterns</h4>" + _table(["key", "pattern", "count", "low (est.)", f"high ({esc(b['patterns'][0].get('high_label', ''))})", "Alex-min", "unmeasured", "basis", "failure type", "place", "count basis"], rows))
+        out.append("<h4>Behavior patterns</h4>" + _table(["key", "pattern", "count", "low (est.)", f"high ({esc(b['patterns'][0].get('high_label', ''))})", "your min", "unmeasured", "basis", "failure type", "place", "count basis"], rows))
         for p in b["patterns"]:
             if p.get("examples"): out.append(f'<div><b>{esc(p["name"])}</b> examples<ul>' + "".join(f'<li><span class="id">{esc(e["content_session_id"] or "")}</span> {esc(e.get("ts_pt") or "")} · {esc(e["basis"])} · <span class="ex">{esc(e["excerpt"])}</span> · {esc(e["label_source"])}</li>' for e in p["examples"][:10]) + "</ul></div>")
         out.append("<h4>Rule effectiveness</h4>")
@@ -530,9 +531,12 @@ def pdf(outdir, chrome="google-chrome"):
     import os, shutil
     from pathlib import Path
     src = os.path.join(outdir, "report.print.html")
-    if not os.path.exists(src):
-        rp = os.path.join(outdir, "report.json")
-        if not os.path.exists(rp): raise FileNotFoundError(f"{src} not found and no report.json to render it from")
+    rp = os.path.join(outdir, "report.json")
+    # A new rollup may reuse an output directory that already holds an older print view.
+    has_view, has_report = os.path.exists(src), os.path.exists(rp)
+    if not has_view and not has_report:
+        raise FileNotFoundError(f"{src} not found and no report.json to render it from")
+    if not has_view or (has_report and os.stat(rp).st_mtime_ns > os.stat(src).st_mtime_ns):
         render_file(rp, outdir, print_mode=True)
     exe = _default_chrome() if chrome == "google-chrome" else shutil.which(chrome)
     if not exe: return None, "PDF skipped, HTML is canonical (google-chrome not found)"

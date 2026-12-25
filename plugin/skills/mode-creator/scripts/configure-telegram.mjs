@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { settingsTarget } from './settings-target.mjs';
 
 function fail(message) {
   console.error(`mode-creator Telegram setup: ${message}`);
@@ -39,9 +41,8 @@ function resolveDataDir() {
   const defaultDir = path.join(homedir(), '.claude-mem');
   const defaultSettings = path.join(defaultDir, 'settings.json');
   if (!existsSync(defaultSettings)) return defaultDir;
-  const parsed = readJson(defaultSettings);
-  const flat = parsed.env && typeof parsed.env === 'object' ? parsed.env : parsed;
-  return flat.CLAUDE_MEM_DATA_DIR ? expandHome(flat.CLAUDE_MEM_DATA_DIR) : defaultDir;
+  const settings = settingsTarget(readJson(defaultSettings));
+  return settings.CLAUDE_MEM_DATA_DIR ? expandHome(settings.CLAUDE_MEM_DATA_DIR) : defaultDir;
 }
 
 function splitCsv(value) {
@@ -133,10 +134,18 @@ function chatsFromUpdates(updates) {
 
 function atomicWriteJson(filePath, value) {
   mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.tmp`);
-  writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  // Random name + exclusive create: a predictable pid-suffixed temp can be
+  // pre-planted as a symlink, and this write carries the full settings file —
+  // including the bot token.
+  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${randomUUID()}.tmp`);
+  writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   chmodSync(tempPath, 0o600);
-  renameSync(tempPath, filePath);
+  try {
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    try { unlinkSync(tempPath); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -144,8 +153,8 @@ const types = splitCsv(args.types);
 const concepts = splitCsv(args.concepts);
 const dataDir = resolveDataDir();
 const settingsPath = path.join(dataDir, 'settings.json');
-let settings = existsSync(settingsPath) ? readJson(settingsPath) : {};
-if (settings.env && typeof settings.env === 'object') settings = settings.env;
+const settingsDocument = existsSync(settingsPath) ? readJson(settingsPath) : {};
+const settings = settingsTarget(settingsDocument);
 
 try {
   let token = process.env.CLAUDE_MEM_TELEGRAM_BOT_TOKEN ?? '';
@@ -202,7 +211,7 @@ try {
   settings.CLAUDE_MEM_TELEGRAM_CHAT_ID = chatId;
   if (types.length > 0) settings.CLAUDE_MEM_TELEGRAM_TRIGGER_TYPES = mergeCsv(settings.CLAUDE_MEM_TELEGRAM_TRIGGER_TYPES, types);
   if (concepts.length > 0) settings.CLAUDE_MEM_TELEGRAM_TRIGGER_CONCEPTS = mergeCsv(settings.CLAUDE_MEM_TELEGRAM_TRIGGER_CONCEPTS, concepts);
-  atomicWriteJson(settingsPath, settings);
+  atomicWriteJson(settingsPath, settingsDocument);
 
   console.log(JSON.stringify({
     ok: true,

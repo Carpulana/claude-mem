@@ -6,15 +6,21 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { settingsTarget } from './settings-target.mjs';
 
 const MODE_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)?$/;
-const ITEM_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// Bundled security types use underscores (security_alert and security_note).
+const ITEM_ID_PATTERN = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
 const REQUIRED_PROMPTS = [
   'system_identity',
   'spatial_awareness',
@@ -94,9 +100,8 @@ function resolveDataDir() {
   const defaultDir = path.join(homedir(), '.claude-mem');
   const defaultSettings = path.join(defaultDir, 'settings.json');
   if (!existsSync(defaultSettings)) return defaultDir;
-  const parsed = readJson(defaultSettings, 'claude-mem settings');
-  const flat = parsed.env && typeof parsed.env === 'object' ? parsed.env : parsed;
-  return flat.CLAUDE_MEM_DATA_DIR ? expandHome(flat.CLAUDE_MEM_DATA_DIR) : defaultDir;
+  const settings = settingsTarget(readJson(defaultSettings, 'claude-mem settings'));
+  return settings.CLAUDE_MEM_DATA_DIR ? expandHome(settings.CLAUDE_MEM_DATA_DIR) : defaultDir;
 }
 
 function deepMerge(base, override) {
@@ -139,7 +144,7 @@ function validateItems(items, label, requiredFields) {
   for (const [index, item] of items.entries()) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) fail(`${label}[${index}] must be an object`);
     for (const field of requiredFields) requireString(item[field], `${label}[${index}].${field}`);
-    if (!ITEM_ID_PATTERN.test(item.id)) fail(`${label}[${index}].id must be lowercase kebab-case`);
+    if (!ITEM_ID_PATTERN.test(item.id)) fail(`${label}[${index}].id must be lowercase words separated by hyphens or underscores`);
     if (seen.has(item.id)) fail(`${label} contains duplicate id: ${item.id}`);
     seen.add(item.id);
   }
@@ -155,7 +160,8 @@ function validateMergedMode(mode) {
   if (!mode.prompts || typeof mode.prompts !== 'object' || Array.isArray(mode.prompts)) {
     fail('prompts must be an object');
   }
-  for (const prompt of REQUIRED_PROMPTS) requireString(mode.prompts[prompt], `prompts.${prompt}`, prompt === 'format_examples');
+  // The meme-tokens mode deliberately has no file placeholder.
+  for (const prompt of REQUIRED_PROMPTS) requireString(mode.prompts[prompt], `prompts.${prompt}`, prompt === 'format_examples' || prompt === 'xml_file_placeholder');
   for (const type of mode.observation_types) {
     if (!mode.prompts.type_guidance.includes(type.id)) fail(`prompts.type_guidance does not mention type: ${type.id}`);
   }
@@ -166,10 +172,18 @@ function validateMergedMode(mode) {
 
 function atomicWriteJson(filePath, value, mode = 0o600) {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.tmp`);
-  writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode });
+  // Random name + exclusive create, the same write configure-telegram.mjs uses:
+  // a predictable pid-suffixed temp can be pre-planted as a symlink, and this
+  // write carries the full settings file, including the Telegram bot token.
+  const tempPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${randomUUID()}.tmp`);
+  writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode, flag: 'wx' });
   chmodSync(tempPath, mode);
-  renameSync(tempPath, filePath);
+  try {
+    renameSync(tempPath, filePath);
+  } catch (error) {
+    try { unlinkSync(tempPath); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 function timestamp() {
@@ -177,7 +191,7 @@ function timestamp() {
 }
 
 const args = parseArgs(process.argv.slice(2));
-if (!args.mode) fail('usage: install-mode.mjs --mode <draft.json> [--mode-id <id>] [--telegram-types <csv>] [--telegram-concepts <csv>] [--dry-run]');
+if (!args.mode) fail('usage: install-mode.mjs --mode <draft.json> [--mode-id <id>] [--project <dir>] [--telegram-types <csv>] [--telegram-concepts <csv>] [--dry-run]');
 
 const sourcePath = path.resolve(args.mode);
 if (!existsSync(sourcePath)) fail(`draft mode file not found: ${sourcePath}`);
@@ -192,6 +206,26 @@ const settingsPath = path.join(dataDir, 'settings.json');
 const destinationPath = path.join(userModesDir, `${modeId}.json`);
 const draft = readJson(sourcePath, 'draft mode');
 
+// --project <dir>: use the mode in that project only, through its
+// .claude-mem.json, and leave the global CLAUDE_MEM_MODE alone.
+let projectFile = null;
+let projectSettings = null;
+if (args.project) {
+  const projectDir = path.resolve(expandHome(args.project));
+  if (!existsSync(projectDir) || !statSync(projectDir).isDirectory()) fail(`project folder not found: ${projectDir}`);
+  // A .claude-mem.json in the home folder would never be read (the mode lookup stops there).
+  const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const realHome = realpathSync(homedir());
+  if (samePath(realpathSync(projectDir), realHome)) fail('pick a project folder, not the home folder');
+  projectFile = path.join(projectDir, '.claude-mem.json');
+  projectSettings = {};
+  if (existsSync(projectFile) && readFileSync(projectFile, 'utf8').trim()) {
+    const parsed = readJson(projectFile, 'project .claude-mem.json');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(`${projectFile} must hold a JSON object`);
+    projectSettings = parsed;
+  }
+}
+
 if (existsSync(path.join(bundledModesDir, `${modeId}.json`))) {
   fail(`mode ID collides with bundled mode: ${modeId}; choose a unique custom ID instead of shadowing bundled configuration`);
 }
@@ -201,8 +235,8 @@ const inheritanceParts = modeId.split('--');
 if (inheritanceParts.length === 2) {
   const parentId = inheritanceParts[0];
   const parentCandidates = [
-    path.join(userModesDir, `${parentId}.json`),
     path.join(bundledModesDir, `${parentId}.json`),
+    path.join(userModesDir, `${parentId}.json`),
   ];
   const parentPath = parentCandidates.find(candidate => existsSync(candidate));
   if (!parentPath) fail(`parent mode not found: ${parentId}`);
@@ -221,7 +255,7 @@ for (const type of telegramTypes) if (!typeIds.has(type)) fail(`Telegram trigger
 for (const concept of telegramConcepts) if (!conceptIds.has(concept)) fail(`Telegram trigger concept is not in this mode: ${concept}`);
 
 if (args['dry-run']) {
-  console.log(JSON.stringify({ ok: true, dryRun: true, modeId, sourcePath, destinationPath, telegramTypes, telegramConcepts }, null, 2));
+  console.log(JSON.stringify({ ok: true, dryRun: true, modeId, sourcePath, destinationPath, projectFile, telegramTypes, telegramConcepts }, null, 2));
   process.exit(0);
 }
 
@@ -235,22 +269,33 @@ if (existsSync(destinationPath)) {
 }
 atomicWriteJson(destinationPath, draft);
 
-let settings = {};
+let settingsDocument = {};
 let settingsBackup = null;
 if (existsSync(settingsPath)) {
-  const parsed = readJson(settingsPath, 'claude-mem settings');
-  settings = parsed.env && typeof parsed.env === 'object' ? parsed.env : parsed;
+  settingsDocument = readJson(settingsPath, 'claude-mem settings');
   settingsBackup = `${settingsPath}.backup-${backupStamp}`;
   copyFileSync(settingsPath, settingsBackup);
   chmodSync(settingsBackup, 0o600);
 }
-if (!args['no-activate']) settings.CLAUDE_MEM_MODE = modeId;
+const settings = settingsTarget(settingsDocument);
+if (!args['no-activate'] && !projectFile) settings.CLAUDE_MEM_MODE = modeId;
 if (telegramTypes.length > 0 || telegramConcepts.length > 0) {
   settings.CLAUDE_MEM_TELEGRAM_ENABLED = 'true';
   settings.CLAUDE_MEM_TELEGRAM_TRIGGER_TYPES = mergeCsv(settings.CLAUDE_MEM_TELEGRAM_TRIGGER_TYPES, telegramTypes);
   settings.CLAUDE_MEM_TELEGRAM_TRIGGER_CONCEPTS = mergeCsv(settings.CLAUDE_MEM_TELEGRAM_TRIGGER_CONCEPTS, telegramConcepts);
 }
-atomicWriteJson(settingsPath, settings);
+atomicWriteJson(settingsPath, settingsDocument);
+
+let projectBackup = null;
+if (projectFile && !args['no-activate']) {
+  if (existsSync(projectFile)) {
+    // Kept beside the settings backups, not in the project, where it could be committed.
+    mkdirSync(path.join(dataDir, 'backups'), { recursive: true });
+    projectBackup = path.join(dataDir, 'backups', `claude-mem.json.${path.basename(path.dirname(projectFile))}.backup-${backupStamp}`);
+    copyFileSync(projectFile, projectBackup);
+  }
+  atomicWriteJson(projectFile, { ...projectSettings, mode: modeId }, 0o644);
+}
 
 console.log(JSON.stringify({
   ok: true,
@@ -258,7 +303,9 @@ console.log(JSON.stringify({
   modeName: merged.name,
   installedAt: destinationPath,
   activated: !args['no-activate'],
+  scope: projectFile ? 'project' : 'global',
+  ...(projectFile ? { projectFile } : {}),
   telegramTypes,
   telegramConcepts,
-  backups: { mode: modeBackup, settings: settingsBackup },
+  backups: { mode: modeBackup, settings: settingsBackup, ...(projectFile ? { project: projectBackup } : {}) },
 }, null, 2));

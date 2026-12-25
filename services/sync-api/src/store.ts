@@ -1,5 +1,5 @@
 /**
- * Per-user ordered sync log. Port of workers/sync-hub/src/do/SyncHub.ts
+ * Per-user ordered sync log. Port of services/sync-hub/src/do/SyncHub.ts
  * onto Postgres: one transaction + advisory lock replaces DO single-threading.
  *
  * Writers (push, projection lease/checkpoint, reset, rename, socket accept)
@@ -15,9 +15,11 @@
  * Neon, versus 2.7ms as a row comparison).
  */
 import type postgres from "postgres";
+import { createHash } from "node:crypto";
 import {
 	assertCanonicalDecimal,
 	compareCanonicalDecimals,
+	CONTENT_KIND_NAMES,
 	decimalMin,
 	incrementCanonicalDecimal,
 	newEpoch,
@@ -31,10 +33,46 @@ import {
 	PROJECTION_PAGE_MAX_OPS,
 	ProjectionPageByteCounter,
 } from "./projection-protocol";
-import type { SocketRegistry } from "./sockets";
+import { AUTH_EXPIRED_CLOSE_CODE, type SocketRegistry } from "./sockets";
 import { CLIENT_CLOSED_REQUEST_ERROR, UserQueue } from "./user-queue";
 
 const MAX_PAGE = 500;
+
+/**
+ * Top of mind (docs: the shared top-of-mind contract, "Older computers never
+ * see these rows"): work_state rows under this project are system lists that
+ * released clients before `top-of-mind-lists` would show as to-dos.
+ */
+export const TOP_OF_MIND_PROJECT = "__top_of_mind__";
+/** X-Sync-Capabilities value of a client that keeps top-of-mind rows out of its lists. */
+export const TOP_OF_MIND_LISTS_CAPABILITY = "top-of-mind-lists";
+/** `only=` value: return just the ops the holdback hides. */
+export const TOP_OF_MIND_ONLY = "top-of-mind";
+/** `held_back` of the stand-in change sent in place of a held-back op. */
+export const TOP_OF_MIND_HELD_BACK = "top-of-mind";
+
+/**
+ * How a pull treats top-of-mind ops: `include` (the client understands them),
+ * `hold` (a stand-in keeps each one's seq: from v17.17.0 a client refuses a
+ * page with a gap, and an older one sets the undecodable stand-in aside), or
+ * `only` (the one-time catch-up: just those ops, in seq order).
+ */
+export type TopOfMindPull = "include" | "hold" | "only";
+
+/** True when a comma-separated X-Sync-Capabilities value names `top-of-mind-lists`. */
+export function hasTopOfMindListsCapability(header: string | null): boolean {
+	return (header ?? "").split(",").some((value) => value.trim() === TOP_OF_MIND_LISTS_CAPABILITY);
+}
+
+/**
+ * A pushed op body that may be top of mind: a work_state row under that
+ * project, or a work_state tombstone (its payload is gone, so the project is
+ * not in the body). The socket fan-out sends only an `advance` for these.
+ */
+export function mayBeTopOfMindOpBody(body: string): boolean {
+	const parsed = parseOpBody(body);
+	return parsed?.kind === "work_state" && (parsed.deleted === true || parsed.payload?.project === TOP_OF_MIND_PROJECT);
+}
 const ADVANCE_MAX_OPS = 100;
 const ADVANCE_MAX_FRAME_BYTES = 262_144;
 export const MAX_DEVICES_PER_USER = 64;
@@ -60,6 +98,21 @@ export interface PushResult {
 	head_seq: string;
 }
 
+export interface RepairHead {
+	entity_rev: string;
+	operation_sha256: string;
+	seq: string;
+}
+export interface RepairRequest {
+	repair_id: string;
+	expected_epoch: string;
+	expected_head: RepairHead | null;
+	op: PushOp;
+}
+export const REPAIR_PRECONDITION_ERROR = "repair_precondition_failed";
+export const REPAIR_AUTHORITY_ERROR = "repair_origin_required";
+interface RepairGuard extends RepairRequest { requestDigest: string }
+
 export interface HubRefusal {
 	refused: true;
 	error: string;
@@ -72,6 +125,8 @@ export interface ChangeOp {
 	body: string;
 	operation_sha256: string;
 	server_ts: string;
+	/** Only on the stand-in for a held-back top-of-mind op (TOP_OF_MIND_HELD_BACK). */
+	held_back?: string;
 }
 
 export interface ChangesResult {
@@ -91,6 +146,7 @@ export interface StatusResult {
 	projected_seq: string;
 	op_count: number;
 	device_count: number;
+	content_kinds: readonly string[];
 }
 
 export interface DeviceMetadata {
@@ -121,6 +177,8 @@ export interface ProjectionLease {
 	head_seq: string;
 	projected_seq: string;
 	target_seq: string;
+	/** Busy answers only: ms until the incumbent lease expires. */
+	retry_after_ms?: number;
 }
 
 export interface ProjectionPage {
@@ -206,16 +264,41 @@ function toChange(row: {
 	};
 }
 
-function changesPage(epoch: string, headSeq: string, rows: ChangeOp[], limit: number): ChangesResult {
+/** The parts of a stored canonical body the top-of-mind holdback reads. */
+function parseOpBody(body: string): { kind?: unknown; deleted?: unknown; id?: unknown; payload?: { project?: unknown } | null } | null {
+	try {
+		const parsed = JSON.parse(body) as unknown;
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as never : null;
+	} catch {
+		return null;
+	}
+}
+
+/** A page row, with whether it is top of mind (a tombstone counts when its entity was). */
+type ChangeRow = ChangeOp & { top_of_mind: boolean };
+
+function changesPage(
+	epoch: string,
+	headSeq: string,
+	rows: ChangeRow[],
+	limit: number,
+	topOfMind: TopOfMindPull = "include",
+): ChangesResult {
 	const more = rows.length > limit;
 	const page = more ? rows.slice(0, limit) : rows;
 	return {
 		protocol_version: 2 as const,
 		epoch,
-		ops: page.map(toChange),
+		// Same seqs, head and `more` either way, so the cursor moves as usual.
+		ops: page.map((row) => topOfMind === "hold" && row.top_of_mind ? heldBack(row) : toChange(row)),
 		head_seq: headSeq,
 		more,
 	};
+}
+
+/** The stand-in for a held-back op: its seq, and nothing a client can decode. */
+function heldBack(row: { seq: string; server_ts: string }): ChangeOp {
+	return { seq: String(row.seq), body: "", operation_sha256: "", server_ts: String(row.server_ts), held_back: TOP_OF_MIND_HELD_BACK };
 }
 
 type Tx = postgres.TransactionSql;
@@ -336,8 +419,12 @@ export class HubStore {
 			if (sockets.length === 0) return;
 			if (ops.length === 0) return;
 			let frame: string;
+			// Every socket client predates top of mind (current clients use
+			// Supabase Realtime), so a batch that may carry a top-of-mind row goes
+			// out as `advance` only: the pull holds the row back for them.
+			const holdBack = ops.some((op) => mayBeTopOfMindOpBody(op.body));
 			const bodyLen = ops.reduce((sum, op) => sum + encoder.encode(op.body).length, 0);
-			if (ops.length > ADVANCE_MAX_OPS || bodyLen > ADVANCE_MAX_FRAME_BYTES) {
+			if (holdBack || ops.length > ADVANCE_MAX_OPS || bodyLen > ADVANCE_MAX_FRAME_BYTES) {
 				frame = JSON.stringify({ type: "advance", epoch, head_seq: head });
 			} else {
 				frame = JSON.stringify({ type: "op", epoch, ops });
@@ -345,7 +432,14 @@ export class HubStore {
 					frame = JSON.stringify({ type: "advance", epoch, head_seq: head });
 				}
 			}
+			const now = Date.now();
 			for (const socket of sockets) {
+				if (socket.authExpiresAtMs <= now) {
+					// Never feed committed content to a socket whose verdict has
+					// lapsed: close it so the client re-handshakes and re-authenticates.
+					try { socket.close(AUTH_EXPIRED_CLOSE_CODE, "auth expired"); } catch { /* drop */ }
+					continue;
+				}
 				if (socket.deviceId === originDeviceId) continue;
 				try { socket.send(frame); } catch { /* drop */ }
 			}
@@ -360,6 +454,7 @@ export class HubStore {
 		ops: PushOp[],
 		deviceName: string | null = null,
 		signal?: AbortSignal,
+		repair?: RepairGuard,
 	): Promise<PushOutcome> {
 		let rows: ValidatedOp[];
 		try {
@@ -393,15 +488,40 @@ export class HubStore {
 		const acked: AckedOp[] = [];
 		try {
 			await this.withUserLock(userId, async (tx) => {
-				await this.touchDevice(tx, userId, deviceId, normalizeDeviceName(deviceName), now);
 				const user = await this.loadUser(tx, userId);
 				headBefore = user.head_seq;
 				epoch = user.epoch;
+				if (repair) {
+					const receipts = await tx<{ request_digest: string; entity_id: string; entity_rev: string; operation_sha256: string; seq: string; epoch: string }[]>`
+						SELECT request_digest, entity_id, entity_rev, operation_sha256, seq, epoch FROM sync_repair_receipts
+						WHERE user_id = ${userId} AND repair_id = ${repair.repair_id}`;
+					const receipt = receipts[0];
+					if (receipt) {
+						if (receipt.request_digest !== repair.requestDigest) throw invalid(REPAIR_PRECONDITION_ERROR);
+						// Receipt remains evidence after an epoch change, but an old log's
+						// ack must never be claimed as applied in the new epoch.
+						if (receipt.epoch !== user.epoch) throw invalid(REPAIR_PRECONDITION_ERROR);
+						const body = rows[0]!.body;
+						acked.push({ id: receipt.entity_id, kind: body.kind, origin_local_id: body.origin_local_id,
+							entity_rev: receipt.entity_rev, operation_sha256: receipt.operation_sha256, seq: receipt.seq });
+						headAfter = user.head_seq;
+						return;
+					}
+					if (user.epoch !== repair.expected_epoch) throw invalid(REPAIR_PRECONDITION_ERROR);
+				}
+				await this.touchDevice(tx, userId, deviceId, normalizeDeviceName(deviceName), now);
 				// One lookup and three set-based writes per push, instead of three
 				// round trips per op while holding the user's lock. The loop below
 				// keeps the old per-op semantics: each op sees the heads written by
 				// earlier ops in the same batch, and any refusal rolls back all of it.
 				const heads = await this.loadEntityHeads(tx, userId, rows);
+				if (repair) {
+					const actual = heads.get(rows[0]!.body.id) ?? null;
+					const expected = repair.expected_head;
+					if ((actual === null) !== (expected === null) || (actual && expected &&
+						(actual.entity_rev !== expected.entity_rev || actual.operation_sha256 !== expected.operation_sha256 || actual.seq !== expected.seq))
+						|| (actual && compareCanonicalDecimals(rows[0]!.body.entity_rev, actual.entity_rev) <= 0)) throw invalid(REPAIR_PRECONDITION_ERROR);
+				}
 				const inserted: InsertedOp[] = [];
 				const finalHeads = new Map<string, InsertedOp>();
 				let head = user.head_seq;
@@ -458,6 +578,13 @@ export class HubStore {
 						WHERE user_id = ${userId}
 					`;
 				}
+				if (repair) {
+					const ack = acked[0]!;
+					await tx`INSERT INTO sync_repair_receipts
+						(user_id, repair_id, request_digest, entity_id, entity_rev, operation_sha256, seq, epoch, expected_head)
+						VALUES (${userId}, ${repair.repair_id}, ${repair.requestDigest}, ${ack.id}, ${ack.entity_rev},
+						${ack.operation_sha256}, ${ack.seq}, ${user.epoch}, ${JSON.stringify(repair.expected_head)}::jsonb)`;
+				}
 			}, signal);
 		} catch (error) {
 			if (error instanceof Error && error.message.startsWith(INVALID_OPS_PREFIX)) {
@@ -469,6 +596,47 @@ export class HubStore {
 
 		this.fanOutCommitted(userId, deviceId, headBefore, epoch, headAfter, newOps);
 		return { acked, head_seq: headAfter };
+	}
+
+	/** A true read-only snapshot: no device touch, cursor update or user creation. */
+	async getRepairHead(userId: string, deviceId: string, entityId: string) {
+		if (typeof entityId !== "string" || entityId.length > 200) throw invalid("invalid repair entity");
+		return this.sql.begin("isolation level repeatable read read only", async (tx) => {
+			const [user] = await tx<{ epoch: string; head_seq: string; projected_seq: string }[]>`
+				SELECT epoch, head_seq, projected_seq FROM sync_users WHERE user_id = ${userId}`;
+			if (!user) throw invalid("repair requires an existing sync account");
+			const [row] = await tx<(RepairHead & { body: string; origin_device_id: string })[]>`
+				SELECT h.entity_rev, h.operation_sha256, h.seq, o.body, h.origin_device_id
+				FROM sync_entity_heads h JOIN sync_ops o ON o.user_id = h.user_id AND o.seq = h.seq
+				WHERE h.user_id = ${userId} AND h.entity_id = ${entityId}`;
+			if (row && row.origin_device_id !== deviceId) throw invalid(REPAIR_AUTHORITY_ERROR);
+			return { protocol_version: 1 as const, capability: "origin-repair-v1" as const, ...user,
+				entity_id: entityId, head: row ? { entity_rev: row.entity_rev, operation_sha256: row.operation_sha256, seq: row.seq } : null,
+				op: row ? { body: row.body, operation_sha256: row.operation_sha256 } : null };
+		});
+	}
+
+	async repairContent(userId: string, deviceId: string, request: RepairRequest, deviceName: string | null = null, signal?: AbortSignal): Promise<PushOutcome> {
+		try {
+			if (!request || !/^[a-zA-Z0-9_-]{20,80}$/.test(request.repair_id) || typeof request.expected_epoch !== "string") throw invalid("invalid repair request");
+			assertCanonicalDecimal(request.expected_epoch, true);
+			const parsed = await parseCanonicalOperation(request.op);
+			if (parsed.body.kind === "mutation" || parsed.body.origin_device_id !== deviceId) throw invalid(REPAIR_AUTHORITY_ERROR);
+			if (request.expected_head !== null) {
+				const h = request.expected_head;
+				if (!h || typeof h !== "object" || Array.isArray(h) || Object.keys(h).sort().join(",") !== "entity_rev,operation_sha256,seq") throw invalid("invalid expected repair head");
+				assertCanonicalDecimal(h.entity_rev, true); assertCanonicalDecimal(h.seq, true);
+				if (!/^[A-Za-z0-9_-]{43}$/.test(h.operation_sha256)) throw invalid("invalid expected repair head");
+				if (compareCanonicalDecimals(parsed.body.entity_rev, h.entity_rev) <= 0) throw invalid(REPAIR_PRECONDITION_ERROR);
+			}
+			const requestDigest = createHash("sha256").update(JSON.stringify([request.expected_epoch, request.expected_head, request.op])).digest("base64url");
+			return this.pushOps(userId, deviceId, [request.op], deviceName, signal, { ...request, requestDigest });
+		} catch (error) {
+			if (error instanceof Error && error.message.startsWith(INVALID_OPS_PREFIX)) return { refused: true, error: error.message };
+			// A malformed canonical wrapper is a client refusal, never an error
+			// log containing supplied content or a retryable server failure.
+			return { refused: true, error: `${INVALID_OPS_PREFIX} invalid repair request` };
+		}
 	}
 
 	/**
@@ -485,9 +653,12 @@ export class HubStore {
 		limit = MAX_PAGE,
 		deviceName: string | null = null,
 		signal?: AbortSignal,
+		topOfMind: TopOfMindPull = "include",
 	): Promise<ChangesOutcome> {
 		if (typeof deviceId !== "string" || deviceId.length === 0) throw invalid("deviceId must be non-empty");
 		const since = assertCanonicalDecimal(sinceSeq);
+		// The catch-up reads below the device's cursor and never acknowledges anything.
+		const acknowledge = (headSeq: string): string => topOfMind === "only" ? "0" : decimalMin(since, headSeq);
 		const lim = Number.isFinite(limit) ? Math.min(MAX_PAGE, Math.max(1, Math.floor(limit))) : MAX_PAGE;
 		const normalizedId = this.normalizeDeviceId(deviceId);
 		const name = normalizeDeviceName(deviceName);
@@ -498,22 +669,22 @@ export class HubStore {
 			`;
 			const user = users[0];
 			if (!user) return null;
-			return { user, rows: await this.selectChangesPage(tx, userId, since, lim) };
+			return { user, rows: await this.selectChangesPage(tx, userId, since, lim, topOfMind) };
 		});
 		if (snapshot !== null) {
-			const acknowledged = decimalMin(since, snapshot.user.head_seq);
+			const acknowledged = acknowledge(snapshot.user.head_seq);
 			if (await this.advanceDeviceCursor(this.sql, userId, normalizedId, name, acknowledged, snapshot.user.epoch)) {
-				return changesPage(snapshot.user.epoch, snapshot.user.head_seq, snapshot.rows, lim);
+				return changesPage(snapshot.user.epoch, snapshot.user.head_seq, snapshot.rows, lim, topOfMind);
 			}
 		}
 		try {
 			return await this.withUserLock(userId, async (tx) => {
 				const user = await this.loadUser(tx, userId);
 				await this.touchDevice(tx, userId, normalizedId, name);
-				const acknowledged = decimalMin(since, user.head_seq);
+				const acknowledged = acknowledge(user.head_seq);
 				await this.advanceDeviceCursor(tx, userId, normalizedId, name, acknowledged, user.epoch);
-				const rows = await this.selectChangesPage(tx, userId, since, lim);
-				return changesPage(user.epoch, user.head_seq, rows, lim);
+				const rows = await this.selectChangesPage(tx, userId, since, lim, topOfMind);
+				return changesPage(user.epoch, user.head_seq, rows, lim, topOfMind);
 			}, signal);
 		} catch (error) {
 			if (isDeviceLimitError(error)) return { refused: true, error: DEVICE_LIMIT_ERROR };
@@ -521,8 +692,32 @@ export class HubStore {
 		}
 	}
 
-	private async selectChangesPage(db: Db, userId: string, since: string, limit: number): Promise<ChangeOp[]> {
-		return db<ChangeOp[]>`
+	/**
+	 * One page after `since`, each row flagged `top_of_mind`: a work_state row
+	 * under the top-of-mind project, or a work_state tombstone of an entity that
+	 * was one. `only` keeps just those rows (the catch-up); `hold` needs the flag.
+	 */
+	private async selectChangesPage(db: Db, userId: string, since: string, limit: number, topOfMind: TopOfMindPull): Promise<ChangeRow[]> {
+		if (topOfMind === "only") {
+			return db<ChangeRow[]>`
+				SELECT o.seq, o.body, o.operation_sha256, o.server_ts, true AS top_of_mind
+				FROM sync_ops AS o
+				WHERE o.user_id = ${userId}
+				  AND (length(o.seq), o.seq) > (length(${since}), ${since})
+				  AND o.kind = 'work_state'
+				  AND (
+				    (o.deleted = 0 AND (o.body::jsonb -> 'payload' ->> 'project') = ${TOP_OF_MIND_PROJECT})
+				    OR (o.deleted = 1 AND EXISTS (
+				      SELECT 1 FROM sync_ops AS p
+				      WHERE p.user_id = o.user_id AND p.entity_id = o.entity_id AND p.deleted = 0
+				        AND p.kind = 'work_state' AND (p.body::jsonb -> 'payload' ->> 'project') = ${TOP_OF_MIND_PROJECT}
+				    ))
+				  )
+				ORDER BY length(o.seq), o.seq
+				LIMIT ${limit + 1}
+			`;
+		}
+		const rows = await db<ChangeOp[]>`
 			SELECT seq, body, operation_sha256, server_ts
 			FROM sync_ops
 			WHERE user_id = ${userId}
@@ -530,6 +725,26 @@ export class HubStore {
 			ORDER BY length(seq), seq
 			LIMIT ${limit + 1}
 		`;
+		if (topOfMind === "include") return rows.map((row) => ({ ...row, top_of_mind: false }));
+		const flagged = rows.map((row) => ({ row, body: parseOpBody(row.body) }));
+		const tombstones = [...new Set(flagged
+			.filter(({ body }) => body?.kind === "work_state" && body.deleted === true && typeof body.id === "string")
+			.map(({ body }) => body!.id as string))];
+		const topOfMindEntities = new Set<string>();
+		if (tombstones.length > 0) {
+			const found = await db<{ entity_id: string }[]>`
+				SELECT DISTINCT entity_id FROM sync_ops
+				WHERE user_id = ${userId} AND entity_id = ANY(${tombstones}::text[]) AND deleted = 0
+				  AND kind = 'work_state' AND (body::jsonb -> 'payload' ->> 'project') = ${TOP_OF_MIND_PROJECT}
+			`;
+			for (const { entity_id } of found) topOfMindEntities.add(entity_id);
+		}
+		return flagged.map(({ row, body }) => ({
+			...row,
+			top_of_mind: body?.kind === "work_state" && (body.deleted === true
+				? typeof body.id === "string" && topOfMindEntities.has(body.id)
+				: body.payload?.project === TOP_OF_MIND_PROJECT),
+		}));
 	}
 
 	/**
@@ -597,6 +812,7 @@ export class HubStore {
 			projected_seq: status.projected_seq,
 			op_count: Number(status.head_seq),
 			device_count: status.device_count,
+			content_kinds: CONTENT_KIND_NAMES,
 		};
 	}
 
@@ -673,6 +889,7 @@ export class HubStore {
 					head_seq: user.head_seq,
 					projected_seq: user.projected_seq,
 					target_seq: target,
+					retry_after_ms: Number(BigInt(user.projection_lease_expires_at) - BigInt(nowValue)),
 				};
 			}
 			const token = crypto.randomUUID();

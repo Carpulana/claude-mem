@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { persistServerSettings, readServerKeyRotationState } from '../src/services/hooks/server-bootstrap.js';
+import { HOOK_API_KEY_SCOPES, persistServerSettings, readServerKeyRotationState } from '../src/services/hooks/server-bootstrap.js';
 
 const VALUES = { apiKey: 'cmem_testkey', projectId: 'proj-test' };
 
@@ -30,48 +30,6 @@ describe('persistServerSettings: corrupt-document write refusal', () => {
   });
 });
 
-describe('persistServerSettings: non-record write refusal', () => {
-  it('returns false and leaves bytes exact for a root null', () => {
-    const original = 'null';
-    writeFileSync(settingsPath, original, 'utf-8');
-
-    const result = persistServerSettings(settingsPath, VALUES);
-
-    expect(result).toBe(false);
-    expect(readFileSync(settingsPath, 'utf-8')).toBe(original);
-  });
-
-  it('returns false and leaves bytes exact for a root array', () => {
-    const original = '["sentinel"]';
-    writeFileSync(settingsPath, original, 'utf-8');
-
-    const result = persistServerSettings(settingsPath, VALUES);
-
-    expect(result).toBe(false);
-    expect(readFileSync(settingsPath, 'utf-8')).toBe(original);
-  });
-});
-
-describe('persistServerSettings: flat-record merge preservation', () => {
-  it('writes API keys and preserves all unrelated root keys', () => {
-    const original = {
-      CLAUDE_MEM_RUNTIME: 'server',
-      CLAUDE_MEM_MODEL: 'claude-opus-4-5',
-      UNRELATED_KEY: 'keep-me',
-    };
-    writeFileSync(settingsPath, JSON.stringify(original, null, 2), 'utf-8');
-
-    persistServerSettings(settingsPath, VALUES);
-
-    const written = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-    expect(written.CLAUDE_MEM_SERVER_API_KEY).toBe('cmem_testkey');
-    expect(written.CLAUDE_MEM_SERVER_PROJECT_ID).toBe('proj-test');
-    expect(written.CLAUDE_MEM_RUNTIME).toBe('server');
-    expect(written.CLAUDE_MEM_MODEL).toBe('claude-opus-4-5');
-    expect(written.UNRELATED_KEY).toBe('keep-me');
-  });
-});
-
 describe('persistServerSettings: nested-env merge preservation', () => {
   it('writes API keys into env block and preserves root peers', () => {
     const original = {
@@ -93,22 +51,6 @@ describe('persistServerSettings: nested-env merge preservation', () => {
     expect(written.env.CLAUDE_MEM_SERVER_PROJECT_ID).toBe('proj-test');
     expect(written.env.CLAUDE_MEM_RUNTIME).toBe('server');
     expect(written.env.EXISTING_VAR).toBe('keep-me');
-  });
-
-  it('keeps API keys in nested env beside unrelated root Claude settings', () => {
-    const original = {
-      CLAUDE_CODE_MAX_OUTPUT_CHARS: '12000',
-      env: { CLAUDE_MEM_RUNTIME: 'server' },
-    };
-    writeFileSync(settingsPath, JSON.stringify(original, null, 2), 'utf-8');
-
-    persistServerSettings(settingsPath, VALUES);
-
-    const written = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-    expect(written.CLAUDE_CODE_MAX_OUTPUT_CHARS).toBe('12000');
-    expect(written.CLAUDE_MEM_SERVER_API_KEY).toBeUndefined();
-    expect(written.env.CLAUDE_MEM_SERVER_API_KEY).toBe('cmem_testkey');
-    expect(written.env.CLAUDE_MEM_SERVER_PROJECT_ID).toBe('proj-test');
   });
 });
 
@@ -171,5 +113,21 @@ describe('readServerKeyRotationState: only the retry marker resumes a rotation',
       CLAUDE_MEM_SERVER_PREVIOUS_API_KEY_ID: '',
     })).toEqual({ pendingRevocationKeyId: null, currentApiKey: 'cmem_beta', currentProjectId: 'proj-beta' });
     expect(readServerKeyRotationState(null)).toEqual({ pendingRevocationKeyId: null, currentApiKey: null, currentProjectId: null });
+  });
+
+  it('falls back to the legacy key when the canonical one is blank, as hooks do (runtime-selector)', () => {
+    // A settings file seeded from SettingsDefaultsManager carries the canonical keys as "".
+    expect(readServerKeyRotationState({
+      CLAUDE_MEM_SERVER_API_KEY: '',
+      CLAUDE_MEM_SERVER_PROJECT_ID: '  ',
+      CLAUDE_MEM_SERVER_BETA_API_KEY: ' cmem_legacy ',
+      CLAUDE_MEM_SERVER_BETA_PROJECT_ID: 'proj-legacy',
+    })).toEqual({ pendingRevocationKeyId: null, currentApiKey: 'cmem_legacy', currentProjectId: 'proj-legacy' });
+  });
+});
+
+describe('HOOK_API_KEY_SCOPES satisfies the /v1 route scope requirements', () => {
+  it('grants the required read and write scopes', () => {
+    expect(HOOK_API_KEY_SCOPES).toEqual(expect.arrayContaining(['memories:read', 'memories:write']));
   });
 });

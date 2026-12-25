@@ -1,102 +1,91 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import {
   OpenAICompatProvider,
-  isOpenAICompatAvailable,
-  resolveOpenAICompatConfig,
 } from '../../src/services/worker/OpenAICompatProvider.js';
+import { anonymousSessionId } from '../../src/services/worker/OpenAICompatibleProvider.js';
 import { resolveOpenAICompatPreset } from '../../src/shared/openai-compat-presets.js';
 
 // OpenCode Go and Zen as presets of the openai-compatible provider (#3623).
 
-const ENV_KEYS = [
-  'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
-  'CLAUDE_MEM_OPENAI_COMPAT_API_KEY',
-  'CLAUDE_MEM_OPENAI_COMPAT_API_KEYS',
-  'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
-  'CLAUDE_MEM_OPENAI_COMPAT_MODEL',
-] as const;
-
 describe('OpenCode presets', () => {
-  it('points opencode-go at the Go endpoint with kimi-k3', () => {
-    const preset = resolveOpenAICompatPreset('opencode-go');
-    expect(preset.baseUrl).toBe('https://opencode.ai/zen/go/v1');
-    expect(preset.defaultModel).toBe('kimi-k3');
-    expect(preset.requiresApiKey).toBe(true);
-  });
-
-  it('points opencode-zen at the Zen endpoint with no default model', () => {
-    const preset = resolveOpenAICompatPreset('opencode-zen');
-    expect(preset.baseUrl).toBe('https://opencode.ai/zen/v1');
-    expect(preset.defaultModel).toBe('');
-    expect(preset.requiresApiKey).toBe(true);
-  });
-
-  describe('resolved through settings', () => {
-    let savedEnv: Record<string, string | undefined>;
-
-    beforeEach(() => {
-      savedEnv = {};
-      for (const key of ENV_KEYS) {
-        savedEnv[key] = process.env[key];
-        process.env[key] = '';
-      }
-    });
-
-    afterEach(() => {
-      for (const key of ENV_KEYS) {
-        if (savedEnv[key] === undefined) delete process.env[key];
-        else process.env[key] = savedEnv[key];
-      }
-    });
-
-    it('resolves the Go endpoint and default model', () => {
-      process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = 'opencode-go';
-      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fixture-opencode-key';
-
-      const config = resolveOpenAICompatConfig();
-      expect(config.apiUrl).toBe('https://opencode.ai/zen/go/v1/chat/completions');
-      expect(config.model).toBe('kimi-k3');
-      expect(isOpenAICompatAvailable()).toBe(true);
-    });
-
-    it('keeps Zen unconfigured until a model is set, so dispatch falls through instead of failing', () => {
-      process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = 'opencode-zen';
-      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fixture-opencode-key';
-      expect(isOpenAICompatAvailable()).toBe(false);
-
-      process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL = 'deepseek-v4-flash';
-      expect(isOpenAICompatAvailable()).toBe(true);
-      expect(resolveOpenAICompatConfig().apiUrl).toBe('https://opencode.ai/zen/v1/chat/completions');
-    });
-  });
-
-  it('sends a plain OpenAI body with the bearer key and no session header', async () => {
-    const config = {
-      apiKey: 'fixture-opencode-key',
-      apiKeys: ['fixture-opencode-key'],
-      model: 'kimi-k3',
-      apiUrl: 'https://opencode.ai/zen/go/v1/chat/completions',
-      preset: resolveOpenAICompatPreset('opencode-go'),
-      requiresApiKey: true,
-    };
-    const fetchSpy = spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-      choices: [{ message: { content: 'ok' } }],
-    }), { status: 200 }));
-    try {
-      await (new OpenAICompatProvider({} as never, {} as never) as unknown as {
-        query(h: unknown[], c: unknown): Promise<unknown>;
-      }).query([{ role: 'user', content: 'observe' }], config);
-
-      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
-      expect(url).toBe('https://opencode.ai/zen/go/v1/chat/completions');
-      const headers = init.headers as Record<string, string>;
-      expect(headers.Authorization).toBe('Bearer fixture-opencode-key');
-      expect(headers['x-opencode-session']).toBeUndefined();
-      expect(JSON.parse(String(init.body)).model).toBe('kimi-k3');
-    } finally {
-      fetchSpy.mockRestore();
+  describe('request headers', () => {
+    function opencodeConfig(presetId: string, model: string) {
+      const preset = resolveOpenAICompatPreset(presetId);
+      return {
+        apiKey: 'fixture-opencode-key',
+        apiKeys: ['fixture-opencode-key'],
+        model,
+        apiUrl: `${preset.baseUrl}/chat/completions`,
+        preset,
+        requiresApiKey: true,
+      };
     }
+
+    /** Run `labels.length` queries at once and return the requests each one went out as. */
+    async function sentRequests(config: unknown, ...labels: unknown[]): Promise<Array<{ headers: Record<string, string>; body: Record<string, unknown> }>> {
+      const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+        choices: [{ message: { content: 'ok' } }],
+      }), { status: 200 }));
+      try {
+        const provider = new OpenAICompatProvider({} as never, {} as never) as unknown as {
+          query(h: unknown[], c: unknown, s?: unknown, t?: unknown, b?: unknown, l?: unknown): Promise<unknown>;
+        };
+        await Promise.all((labels.length ? labels : [undefined]).map((label) =>
+          provider.query([{ role: 'user', content: 'observe' }], config, undefined, undefined, undefined, label)));
+        return fetchSpy.mock.calls.map(([, init]) => {
+          const request = init as RequestInit;
+          return { headers: request.headers as Record<string, string>, body: JSON.parse(String(request.body ?? '{}')) };
+        });
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+
+    it('sends each observed session its own x-opencode-session on Go (#4581)', async () => {
+      const requests = await sentRequests(
+        opencodeConfig('opencode-go', 'kimi-k3'),
+        { kind: 'observation', sessionId: anonymousSessionId('session-a') },
+        { kind: 'observation', sessionId: anonymousSessionId('session-b') },
+      );
+      expect(requests[0].headers.Authorization).toBe('Bearer fixture-opencode-key');
+      expect(requests.map((request) => request.headers['x-opencode-session']).sort()).toEqual(
+        [anonymousSessionId('session-a'), anonymousSessionId('session-b')].sort(),
+      );
+    });
+
+    it('asks OpenCode Go to skip thinking in the shape it understands', async () => {
+      // Go ignores `reasoning: { enabled: false }`; only reasoning_effort turns thinking
+      // off, and thinking otherwise spends the observer's output budget.
+      const saved = process.env.CLAUDE_MEM_OPENAI_COMPAT_REASONING;
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_REASONING = '';
+      try {
+        const [request] = await sentRequests(
+          opencodeConfig('opencode-go', 'deepseek-v4.1-flash'),
+          { kind: 'observation', sessionId: anonymousSessionId('session-a') },
+        );
+        expect(request.body.reasoning).toBeUndefined();
+        expect(request.body.reasoning_effort).toBe('none');
+      } finally {
+        if (saved === undefined) delete process.env.CLAUDE_MEM_OPENAI_COMPAT_REASONING;
+        else process.env.CLAUDE_MEM_OPENAI_COMPAT_REASONING = saved;
+      }
+    });
+
+    it('declares the reasoning-off shape the gateway honours', () => {
+      expect(resolveOpenAICompatPreset('opencode-go').reasoningOff).toBe('effort-none');
+    });
+
+    it('sends no session header without a label, or on a preset that does not ask for one', async () => {
+      const [unlabelled] = await sentRequests(opencodeConfig('opencode-go', 'kimi-k3'));
+      expect(unlabelled.headers['x-opencode-session']).toBeUndefined();
+
+      const [zen] = await sentRequests(
+        opencodeConfig('opencode-zen', 'deepseek-v4-flash'),
+        { kind: 'observation', sessionId: anonymousSessionId('session-a') },
+      );
+      expect(zen.headers['x-opencode-session']).toBeUndefined();
+    });
   });
 });

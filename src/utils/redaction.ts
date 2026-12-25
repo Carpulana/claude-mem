@@ -9,93 +9,795 @@ export interface RedactionPattern {
   regex: RegExp;
 }
 
+interface CompiledRedactionPattern extends RedactionPattern {
+  /** Fast necessary-condition check; false guarantees `regex` cannot match. */
+  prefilter?: (text: string) => boolean;
+}
+
 export interface RedactionConfig {
   enabled: boolean;
   disabledBuiltinPatterns?: string[];
   customPatterns?: { name: string; regex: string }[];
   logMatches?: boolean;
+  /** CLAUDE_MEM_REDACT_GENERIC_ENABLED: also run GENERIC_REDACTION_PATTERNS. Off by default. */
+  genericEnabled?: boolean;
 }
 
 export interface RedactionResult {
   redacted: string;
   counts: Record<string, number>;
-  /** The input was over the size cap and was replaced whole by an oversize marker. */
+  /** The input was over the size cap, so it was scanned in overlapping windows. saveMemory refuses such a note. */
   oversize: boolean;
 }
 
+// The value shape shared by the generic built-ins below (issue #4745): a
+// lookahead demands 8 value-class chars, then the match itself demands at
+// least one letter — so purely numeric values (`max_tokens=4096`) and shorter
+// strings never redact. The class holds only bytes found in real secrets and
+// stops at whitespace/quotes/angle brackets, so `<redacted …/>` markers can
+// never re-match and a value never swallows surrounding shell/JSON syntax.
+const GENERIC_VALUE_CLASS = String.raw`[A-Za-z0-9_.\-+/=~@#$%^*!?]`;
+const GENERIC_VALUE = `(?=${GENERIC_VALUE_CLASS}{8})${GENERIC_VALUE_CLASS}*[A-Za-z]${GENERIC_VALUE_CLASS}*`;
+
+// An optional quote, possibly JSON-escaped: the worker scans
+// `JSON.stringify(toolInput)`, where `DB_PASSWORD="x"` arrives as
+// `DB_PASSWORD=\"x\"`. The backslash stays out of GENERIC_VALUE_CLASS, so a
+// value still ends at the escaped closing quote.
+const OPTIONAL_QUOTE = String.raw`(?:\\{0,3}["'])?`;
+// Bounded on purpose: an unbounded `\s*` inside a lookbehind re-scans the
+// whole whitespace run at every position in it, which is quadratic and
+// stalled the synchronous capture path for seconds on padded output.
+const BOUNDED_SPACE = String.raw`\s{0,8}`;
+
+function genericBuiltinRegex(lookbehind: string): RegExp {
+  // 'i' because the key spellings above are lowercase while captured keys are
+  // not (`db_password:`, `authorization:`); every entry stays disable-able by
+  // name via CLAUDE_MEM_REDACT_DISABLED_BUILTINS like the vendor built-ins.
+  return new RegExp(`${lookbehind}${GENERIC_VALUE}`, 'gi');
+}
+
+// A webhook host, matched in any letter case (DNS names are case-insensitive)
+// and only where a host can start: after `//`, after userinfo `@`, or after a
+// character that cannot be part of a URL path. `host` is a regex source whose
+// letters are made case-insensitive one by one, so the rest of the pattern
+// keeps its case-sensitive path checks.
+function webhookHost(host: string): string {
+  const ci = host.replace(/\\.|[a-z]/g, (c) => (c.length === 1 ? `[${c}${c.toUpperCase()}]` : c));
+  return String.raw`(?:^|\/\/|@|[^\w.\/@%-])${ci}`;
+}
+
+/** `key=value`, `key: value`, `"key": "value"`, with JSON-escaped quotes too. */
+function keyedLookbehind(key: string): string {
+  return `(?<=${key}${OPTIONAL_QUOTE}${BOUNDED_SPACE}[=:]${BOUNDED_SPACE}${OPTIONAL_QUOTE})`;
+}
+
+// The AWS key names are also given as an argument with the value after them:
+// `aws configure set aws_secret_access_key …`, `setx AWS_SECRET_ACCESS_KEY "…"`,
+// `set -gx AWS_SECRET_ACCESS_KEY …` in fish, `ENV AWS_SECRET_ACCESS_KEY …` in a
+// Dockerfile, `SetEnvironmentVariable('AWS_SECRET_ACCESS_KEY', '…')`. In JSON
+// text a tab between them is the two characters `\t`.
+function awsKeyLookbehind(key: string): string {
+  return `(?<=${key}${OPTIONAL_QUOTE}(?:${BOUNDED_SPACE}[=:,]${BOUNDED_SPACE}|(?:[ \\t]|\\\\{1,3}t){1,8})${OPTIONAL_QUOTE})`;
+}
+
+// generic_token takes any `*_TOKEN` / `*_SECRET` / `*_API_KEY` key in every
+// keyed style. The bare names (`token`, `secret`, `api_key`), the same keys
+// GENERIC_TOKEN_KEY pairs in structured payloads, are also ordinary
+// identifiers in source code (`const token = getToken();`, `token: TokenType;`),
+// so in text they count only in config-shaped positions:
+// - a quoted key with a quoted value (`"secret": "…"`, JSON-escaped too);
+// - an env/shell or query assignment with no spaces around `=`, at the start
+//   or after whitespace, `?` or `&` (`api_key=…`, `export secret=…`,
+//   `?token=…`), whose value is not a call (`token=getAuthToken()`);
+// - a CLI flag (`--token=…`, `--api-key …`), prefixed ones too
+//   (`--auth-token …`, `--client-secret=…`, `--hf-token …`);
+// - a yaml line (`token: …` at a line start, raw or JSON-escaped `\n`) whose
+//   value runs to the end of the line, which a typed field (`token: T;`) doesn't.
+// The worker scans tool output as `JSON.stringify(response)`, so a JSON
+// string's own quotes count as the start and end of its text, and escaped
+// whitespace (`\n`, `\t`) as whitespace.
+const BARE_TOKEN_KEY = String.raw`(?:token|secret|api_key)`;
+const ESCAPED_QUOTE = String.raw`\\{0,3}["']`;
+const STRING_EDGE = String.raw`(?<!\\)"`;
+const ASSIGNMENT_START = String.raw`(?:^|[\s?&]|\\[nrt]|${STRING_EDGE})`;
+const LINE_START = String.raw`(?:^|\n|\\n|${STRING_EDGE})[ \t]{0,8}(?:-[ \t]{1,8})?`;
+const LINE_END = String.raw`(?:${ESCAPED_QUOTE})?[ \t]{0,8}(?:$|\r?\n|\\{1,3}[rn]|#|${STRING_EDGE})`;
+const GENERIC_TOKEN_REGEX = new RegExp([
+  `${keyedLookbehind(String.raw`\b\w*_${BARE_TOKEN_KEY}`)}${GENERIC_VALUE}`,
+  `(?<=${ESCAPED_QUOTE}${BARE_TOKEN_KEY}${ESCAPED_QUOTE}${BOUNDED_SPACE}:${BOUNDED_SPACE}${ESCAPED_QUOTE})${GENERIC_VALUE}`,
+  `(?<=${ASSIGNMENT_START}${BARE_TOKEN_KEY}=${OPTIONAL_QUOTE})${GENERIC_VALUE}(?!\\(|${GENERIC_VALUE_CLASS})`,
+  String.raw`(?<=--(?:[a-z0-9]+[-_])*(?:token|secret|api[-_]key)(?:=|[ \t]{1,8})${OPTIONAL_QUOTE})${GENERIC_VALUE}`,
+  `(?<=${LINE_START}${BARE_TOKEN_KEY}:[ \\t]{1,8}${OPTIONAL_QUOTE})${GENERIC_VALUE}(?=${LINE_END})`,
+].join('|'), 'gi');
+
+// The worker scans tool I/O as JSON.stringify(...) (worker/http/shared.ts), so a
+// newline, tab or carriage return right before a key arrives as the two
+// characters `\n`, `\t` or `\r`. The letter is a word character, so a pattern
+// that starts with `\b` can't match there, and a key printed at the start of a
+// line was stored verbatim. Every `\b` that opens a pattern or one of its
+// alternatives also accepts that escaped pair, the way ASSIGNMENT_START does
+// for the generic patterns.
+const ESCAPED_WHITESPACE_OR_WORD_BOUNDARY = String.raw`(?:(?<=\\[nrt])|\b)`;
+function matchAfterEscapedWhitespace<T extends RedactionPattern>(pattern: T): T {
+  const source = pattern.regex.source.replace(/(^|\||\(\?:|\(\?<=)\\b/g, `$1${ESCAPED_WHITESPACE_OR_WORD_BOUNDARY}`);
+  return { ...pattern, regex: new RegExp(source, pattern.regex.flags) };
+}
+
+// A Cookie/Set-Cookie header value runs to a line end, a quote, a backtick, a
+// backslash (an escaped `\n` or `\"` in JSON text) or a `<` (a marker).
+const COOKIE_VALUE_CHAR = String.raw`[^\\\n\r"'\`<]`;
+// What follows `cookie:` or `cookie =` is often code or prose instead: `const
+// cookie = parse(header)`, `"cookie": "^1.0.2"`, `fix the cookie: it expires too
+// early`. So the value has to look like a cookie, in one of three ways.
+// It starts with a `name=`, after any cookies that have no name (`foo; sid=…`).
+// A name can hold one `:` (`koa:sess`). With more, text that repeats `cookie:`
+// would be read to its end again from each one.
+const COOKIE_NAME_CHAR = String.raw`[^\s=:;,/"'\`\\<>(){}]`;
+const COOKIE_NAME = String.raw`(?:${COOKIE_NAME_CHAR}*;[ \t]?)*${COOKIE_NAME_CHAR}+(?::${COOKIE_NAME_CHAR}+)?=`;
+// Or it holds an id: 12 or more hex, base64 or URL-encoded characters with a digit
+// among them. This finds a value that has no name (`COOKIE=53616c74…` in a .env
+// file) or sits in a printed object (`Cookie: {JSESSIONID=…}`). Shorter ones are
+// often names in code (`response1`, `Uint8Array`). Only the first 200 characters
+// are searched, which keeps text that repeats `cookie:` cheap. That is enough for
+// a Roblox cookie, whose id follows a warning of 115 characters.
+const COOKIE_ID = String.raw`${COOKIE_VALUE_CHAR}{0,200}?(?<![\w%+/-])(?=[\w%+/-]*\d)[\w%+/-]{12}`;
+// Or it is one word assigned without spaces, as in a .env file (`COOKIE=hunter2`,
+// `COOKIE="hunter2"`). The word has to end its line or string, so `cookie=header)`
+// and `document.cookie=name+value;` are left alone.
+const COOKIE_ENV_VALUE = String.raw`(?<=cookie=${OPTIONAL_QUOTE})[\w%/.~|-]{4,}[ \t]*(?:$|[\\\n\r"'\`])`;
+
+// Cookies given to curl as an option: `--cookie`, or `-b` alone or at the end of
+// combined flags (`-sSLb`). DevTools' "Copy as cURL" writes them this way. curl
+// reads a value without a `=` as a file name, so only `name=value` counts. `-b`
+// means other things to other programs, so it has to be in the curl command
+// itself: the search back goes over whole quoted strings and stops at an unquoted
+// `;`, `|`, `&` or line break. A line break after `\`, `^` (cmd) or a backtick
+// (PowerShell) continues the command. In JSON text a line break or tab is an
+// escaped pair such as `\t`.
+// curl takes what follows the first `b` as the value, so no `b` comes before it.
+const WHITESPACE_CHAR = String.raw`(?:\s|\\{1,3}[nrt])`;
+const FLAG_B = '-[A-Zac-z]{0,8}b';
+// A continued line: `\` in sh, `^` in cmd or a backtick in PowerShell before the line break.
+const LINE_CONTINUATION = String.raw`(?:\\{1,2}|[\^\`])(?:\r?\n|(?:\\r)?\\n)`;
+const OPTION_GAP = String.raw`(?:[ \t]|\\{1,3}t|${LINE_CONTINUATION})`;
+// The quote that closes a quoted path to curl (`"/usr/bin/curl" -b …`).
+const CURL_PATH_END = String.raw`(?:(?<=[\\/].{4})(?:\.[Ee][Xx][Ee])?\\{0,3}["'](?=${WHITESPACE_CHAR}))?`;
+const COMMAND_END = String.raw`(?:(?<![\\^])[;|&]|(?<![\\^\`](?:\\r|\r)?)(?:\\n|\n))`;
+// A `'` after a backslash is an escaped one (`'it'\''s'`, `$'it\'s'`), unless
+// whitespace follows: then it closes a string that ends in a backslash. Inside
+// `$'…'`, bash's string with escapes, one backslash always escapes it. Two are an
+// escaped backslash in a command but `\'` in JSON text (`$'users\\' choices'`), so
+// there it closes the string only when an option, a quote, a URL or one word and
+// then an option (`example.com -b`) follows.
+const ESCAPED_SINGLE_QUOTE = String.raw`(?<=\\)'(?!${WHITESPACE_CHAR})`;
+const SINGLE_QUOTE = String.raw`(?:(?<!\\)'|(?<=\\)'(?=${WHITESPACE_CHAR}))`;
+const NOT_FLAG_B = `(?!${WHITESPACE_CHAR}${FLAG_B})`;
+const ESCAPES_STRING_END = String.raw`(?<=\\\\)'(?=${WHITESPACE_CHAR}(?:[-\\$'"]|https?:|[^\s'"\\]+${WHITESPACE_CHAR}-))`;
+const ESCAPES_STRING = String.raw`\$'(?:${NOT_FLAG_B}(?:[^']|(?<=\\)(?!${ESCAPES_STRING_END})'))*(?:(?<!\\)'|${ESCAPES_STRING_END})`;
+const QUOTED_WORD = String.raw`(?:${ESCAPES_STRING}|(?<!\$)${SINGLE_QUOTE}(?:${NOT_FLAG_B}(?:[^']|${ESCAPED_SINGLE_QUOTE}))*${SINGLE_QUOTE}|"(?:${NOT_FLAG_B}[^"])*")`;
+const CURL_WORDS = String.raw`(?:${NOT_FLAG_B}(?!${COMMAND_END})(?:[^'"]|${ESCAPED_SINGLE_QUOTE}|${QUOTED_WORD}))*`;
+// The search back passes at most 2 earlier `-b` options: a real command has one, or
+// one for a cookie file and one for a cookie. Without a limit, text that repeats
+// `-b a=b` is read again from the start for each one; with it, the slowest 1 MB
+// input found takes about 1.7 s in JavaScriptCore, the engine Bun uses. That engine
+// also gives up on a search back over more than about 65 KB of one command.
+const CURL_COOKIE_FLAG = String.raw`\b[Cc][Uu][Rr][Ll]\b${CURL_PATH_END}${CURL_WORDS}(?:${WHITESPACE_CHAR}(?=${FLAG_B})${CURL_WORDS}){0,2}${WHITESPACE_CHAR}${FLAG_B}${OPTION_GAP}{0,8}`;
+const COOKIE_LONG_OPTION = String.raw`--cookie(?:=|${OPTION_GAP}{1,8})`;
+const COOKIE_OPTION = `(?:${CURL_COOKIE_FLAG}|${COOKIE_LONG_OPTION})`;
+// An unquoted value ends where the command does. cmd passes `;` on to curl, so
+// `;` belongs to the value while another `name=` follows without a space.
+const UNQUOTED_COOKIE_CHAR = String.raw`(?:[^\\\s"'\`<;&|]|(?<=\^)[;&|]|(?:;+[^\s=;&|"'\\<]+)+=)`;
+// Each alternative starts with a short check, so the search back runs only right
+// after an option.
+const CURL_COOKIE_REGEX = new RegExp([
+  String.raw`(?<=["'])(?=[^\s=;"'\\<]+=)(?<=${COOKIE_OPTION}[$^]?\\{0,3}["'])${COOKIE_VALUE_CHAR}{4,}`,
+  String.raw`(?<=${FLAG_B}${OPTION_GAP}{0,8}|${COOKIE_LONG_OPTION})(?=[^\s=;"'\\<$^])(?<=${COOKIE_OPTION})(?=[^\s=;"'\\<$^]+=)${UNQUOTED_COOKIE_CHAR}{4,}`,
+].join('|'), 'g');
+
+const PREFILTER_COOKIE = /cookie/i;
+const PREFILTER_CURL_COOKIE = /curl|--cookie/i;
+const PREFILTER_AWS_SECRET = /aws_secret_access_key|secretaccesskey/i;
+const PREFILTER_AWS_SESSION = /aws_session_token|sessiontoken/i;
+const PREFILTER_AZURE_KEY = /accountkey|sharedaccesskey/i;
+const PREFILTER_GITHUB_PAT =/gh[oprsu]_|github_pat_/;
+const PREFILTER_GITLAB = /gl(?:pat|dt|rtr?|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat|oas)-/;
+const PREFILTER_SLACK_WEBHOOK = /hooks\.slack\.com/i;
+const PREFILTER_DISCORD_WEBHOOK = /discord(?:app)?\.com/i;
+const PREFILTER_GENERIC_PASSWORD = /passw|_pwd/i;
+const PREFILTER_GENERIC_TOKEN = /token|secret|api[_-]key/i;
+const PREFILTER_AUTHORIZATION = /authorization/i;
+const PREFILTER_BEARER = /bearer/i;
+const PREFILTER_BASIC = /basic/i;
+
+// Necessary-condition guards for each built-in and generic pattern. Returning
+// false proves the full regex cannot match; omitting a key fails safe by always
+// running the regex.
+const REDACTION_PREFILTERS: Record<string, (text: string) => boolean> = {
+  cookie_header: (t) => PREFILTER_COOKIE.test(t),
+  curl_cookie: (t) => PREFILTER_CURL_COOKIE.test(t),
+  url_credentials: (t) => t.includes('://') && t.includes('@'),
+  aws_access_key: (t) => t.includes('AKIA') || t.includes('ASIA'),
+  aws_secret_key: (t) => PREFILTER_AWS_SECRET.test(t),
+  aws_session_token: (t) => PREFILTER_AWS_SESSION.test(t),
+  azure_connection_key: (t) => PREFILTER_AZURE_KEY.test(t),
+  github_pat: (t) => t.includes('_') && PREFILTER_GITHUB_PAT.test(t),
+  openai_key: (t) => t.includes('sk-'),
+  anthropic_key: (t) => t.includes('sk-ant-'),
+  slack_token: (t) => t.includes('xox') || t.includes('xapp-'),
+  telegram_bot_token: (t) => t.includes(':A'),
+  jwt: (t) =>t.includes('eyJ'),
+  private_key_pem: (t) => t.includes('PRIVATE KEY'),
+  stripe_key: (t) => t.includes('_live_') || t.includes('_test_') || t.includes('whsec_'),
+  square_token: (t) => t.includes('EAAA') || t.includes('sq0'),
+  google_api_key: (t) => t.includes('AIza'),
+  google_oauth_token: (t) => t.includes('ya29.'),
+  google_oauth_secret: (t) => t.includes('GOCSPX-'),
+  gitlab_token: (t) => PREFILTER_GITLAB.test(t),
+  huggingface_token: (t) => t.includes('hf_'),
+  replicate_token: (t) => t.includes('r8_'),
+  planetscale_token: (t) => t.includes('pscale_'),
+  npm_token: (t) => t.includes('npm_'),
+  docker_pat: (t) => t.includes('dckr_'),
+  linear_key: (t) => t.includes('lin_api_'),
+  notion_token: (t) => t.includes('ntn_') || t.includes('secret_'),
+  sendgrid_key: (t) => t.includes('SG.'),
+  brevo_key: (t) => t.includes('sib-'),
+  digitalocean_token: (t) => t.includes('_v1_'),
+  shopify_token: (t) => t.includes('shp') && t.includes('_'),
+  pypi_token: (t) => t.includes('pypi-AgE'),
+  rubygems_key: (t) => t.includes('rubygems_'),
+  databricks_token: (t) => t.includes('dapi'),
+  vault_token: (t) => t.includes('hvs.') || t.includes('hvb.'),
+  nvidia_nim_key: (t) => t.includes('nvapi-'),
+  runcrate_key: (t) => t.includes('rc_live_'),
+  cloudflare_token: (t) => t.includes('cfk_') || t.includes('cfut_') || t.includes('cfat_'),
+  netlify_token: (t) => t.includes('nfp_') || t.includes('nfc_') || t.includes('nfo_'),
+  vercel_token: (t) => t.includes('vc') && t.includes('_'),
+  tailscale_key: (t) => t.includes('tskey-'),
+  groq_key: (t) => t.includes('gsk_'),
+  xai_key: (t) => t.includes('xai-'),
+  perplexity_key: (t) => t.includes('pplx-'),
+  supabase_token: (t) => t.includes('sbp_') || t.includes('sb_secret_'),
+  sentry_token: (t) => t.includes('sntry'),
+  grafana_token: (t) => t.includes('glsa_') || t.includes('glc_'),
+  postman_key: (t) => t.includes('PMAK-'),
+  new_relic_key: (t) => t.includes('NRAK-'),
+  figma_token: (t) => t.includes('figd_'),
+  airtable_token: (t) => t.includes('pat'),
+  pulumi_token: (t) => t.includes('pul-'),
+  doppler_token: (t) => t.includes('dp.'),
+  heroku_key: (t) => t.includes('HRKU-AA'),
+  atlassian_token: (t) => t.includes('ATATT3'),
+  slack_webhook: (t) => PREFILTER_SLACK_WEBHOOK.test(t),
+  discord_webhook: (t) => PREFILTER_DISCORD_WEBHOOK.test(t),
+  claude_mem_key: (t) => t.includes('cmem_') || t.includes('cm_pro_'),
+  generic_password: (t) => PREFILTER_GENERIC_PASSWORD.test(t),
+  generic_token: (t) => PREFILTER_GENERIC_TOKEN.test(t),
+  bearer_token: (t) => PREFILTER_AUTHORIZATION.test(t) && PREFILTER_BEARER.test(t),
+  basic_auth: (t) => PREFILTER_AUTHORIZATION.test(t) && PREFILTER_BASIC.test(t),
+};
+
 export const BUILTIN_REDACTION_PATTERNS: RedactionPattern[] = [
-  { name: 'aws_access_key',  regex: /AKIA[0-9A-Z]{16}/g },
-  // Known limitation: only matches shell-style (`KEY=val`, `KEY='val'`) and
-  // yaml-style (`KEY: val`); JSON-style `"KEY": "val"` is not anchored
-  // because the lookbehind expects `=`/`:` directly after the key name.
-  { name: 'aws_secret_key',  regex: /(?<=AWS_SECRET_ACCESS_KEY\s*[=:]\s*['"]?)[A-Za-z0-9/+=]{40}/g },
-  { name: 'github_pat',      regex: /\bgh[oprs]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b/g },
-  { name: 'openai_key',      regex: /\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b/g },
-  { name: 'anthropic_key',   regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
-  { name: 'slack_token',     regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
-  { name: 'jwt',             regex: /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g },
-  { name: 'private_key_pem', regex: /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g },
-  { name: 'stripe_key',      regex: /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{24,}\b/g },
-  { name: 'google_api_key',  regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  // A `Cookie`/`Set-Cookie` header value is a session credential whatever the
+  // cookie is named (`Cookie: sessionid=...`, `set-cookie: sid=...`), as printed
+  // by `curl -v`, a proxy log or a captured response dump. Only the value is
+  // replaced, so the key stays readable. The Cowork shim has redacted these
+  // since the plugin landed (its COOKIE_RE, #3733), so the same session text
+  // was redacted on the way to cmem.ai and stored verbatim by the local worker.
+  // keyedLookbehind takes JSON-escaped keys (`\"Cookie\":\"…\"`); an optional
+  // `[` takes the first entry of Node's `"set-cookie": ["…"]` array. The value
+  // stops at a line end, a quote or a backslash, so in `JSON.stringify` text it
+  // ends before an escaped `\n` or `\"` and leaves the rest of the payload and
+  // its JSON intact, and at `<`, so it never re-redacts its own marker. The
+  // 4-char floor keeps a bare `Cookie: a=b` placeholder out. First in the list:
+  // the whole header value goes before a vendor pattern can split it with its
+  // marker and leave a later cookie in the same header readable.
+  { name: 'cookie_header',   regex: new RegExp(`(?<=(?:\\b(?:set-)?cookie)${OPTIONAL_QUOTE}${BOUNDED_SPACE}[=:]${BOUNDED_SPACE}(?:\\[${BOUNDED_SPACE})?${OPTIONAL_QUOTE})(?![ \\t])(?=${COOKIE_NAME}|${COOKIE_ID}|${COOKIE_ENV_VALUE})${COOKIE_VALUE_CHAR}{4,}`, 'gi') },
+  // Its own pattern because `-b` is case-sensitive: curl's `-B` is `--use-ascii`.
+  { name: 'curl_cookie',     regex: CURL_COOKIE_REGEX },
+  // The password in a URL's userinfo: `postgres://app:hunter2@db/prod`,
+  // `redis://:hunter2@cache:6379/0`, `https://user:pass@host/repo.git` (what
+  // `git remote -v` and a DATABASE_URL print). Only the password is replaced,
+  // so the scheme, user and host stay readable. The value stops at `/`,
+  // whitespace and quotes. An unescaped `@` in it (`app:p@ss@db`) belongs to the
+  // password, as URL parsers read it: the last `@` before the host's end starts
+  // the host. A `<` start keeps an earlier marker and a `$`/`{`
+  // start keeps a `${DB_PASS}` placeholder from being taken for a secret.
+  // First in the list, so the whole password goes before a vendor pattern can
+  // split it with its marker and leave the rest of it behind.
+  { name: 'url_credentials', regex: /(?<=\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"<>]*:)(?![${<])(?:[^\s\/@'"<>]+(?:@[^\s\/@?#\\'"<>]*)*|(?:@[^\s\/@?#\\'"<>]*)+)(?=@)/gi },
+  // `AKIA` is a long-term access key ID; `ASIA` is the temporary one that STS,
+  // SSO and instance roles hand out (`aws sts assume-role`, `aws configure
+  // export-credentials`), printed next to its secret and session token.
+  { name: 'aws_access_key',  regex: /(?:AKIA|ASIA)[0-9A-Z]{16}/g },
+  // Anchored to its key names: `AWS_SECRET_ACCESS_KEY=…` in env output,
+  // `aws_secret_access_key = …` in ~/.aws/credentials and SDK arguments (any
+  // letter case), and `"SecretAccessKey": "…"` in `aws sts` / `aws configure
+  // export-credentials` JSON, which prints it beside the ASIA key ID and the
+  // session token. awsKeyLookbehind also takes JSON-style `"KEY": "val"`.
+  { name: 'aws_secret_key',  regex: new RegExp(`${awsKeyLookbehind(String.raw`(?:aws_secret_access_key|\bSecretAccessKey)`)}[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=_-]|[.][A-Za-z0-9])`, 'gi') },
+  // The session token of temporary credentials (STS, SSO, `aws configure
+  // export-credentials`) grants access together with the key pair, so it is
+  // anchored to its key names the same way: `AWS_SESSION_TOKEN=…` in env
+  // output, `aws_session_token = …` in ~/.aws/credentials and
+  // `"SessionToken": "…"` in `aws sts` JSON. Real tokens run to hundreds of
+  // base64 characters; the 100-char floor keeps short placeholders out.
+  { name: 'aws_session_token', regex: new RegExp(`${awsKeyLookbehind(String.raw`\b(?:aws_session_token|SessionToken)`)}[A-Za-z0-9/+=]{100,}(?![A-Za-z0-9/+=_-]|[.][A-Za-z0-9])`, 'gi') },
+  // The key inside an Azure connection string: `AccountKey=…` for Storage and
+  // Cosmos DB (64 bytes in base64), `SharedAccessKey=…` for Service Bus, Event
+  // Hubs and IoT Hub (32 bytes). The account and endpoint around it stay readable
+  // (https://learn.microsoft.com/azure/storage/common/storage-configure-connection-string).
+  { name: 'azure_connection_key', regex: new RegExp(`${keyedLookbehind(String.raw`\b(?:AccountKey|SharedAccessKey)`)}(?:[A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{43}=)(?![A-Za-z0-9+/=])`, 'gi') },
+  { name: 'github_pat',      regex: /\bgh[oprsu]_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{82}\b/g },
+  // openai_key, anthropic_key, slack_token, jwt and google_api_key end in a
+  // class that includes `-`. A closing `\b` after a `-` needs a word character
+  // to follow, so a Google key ending in `-` was not redacted at all and the
+  // others left their final `-` in the stored text. `(?!\w)` is the same
+  // "the token ends here" check without that gap.
+  { name: 'openai_key',      regex: /\bsk-(?!ant-)[A-Za-z0-9_-]{20,}(?!\w)/g },
+  { name: 'anthropic_key',   regex: /\bsk-ant-[A-Za-z0-9_-]{20,}(?!\w)/g },
+  // Slack bot/user/legacy tokens (`xoxb-`, `xoxp-`, …), refresh tokens from
+  // token rotation (`xoxe-`) and app-level Socket Mode tokens (`xapp-`).
+  { name: 'slack_token',     regex: /\b(?:xox[abeprs]|xapp)-[A-Za-z0-9-]{10,}(?!\w)/g },
+  // Telegram bot tokens (`<bot id>:A` + 34 characters), which
+  // CLAUDE_MEM_TELEGRAM_BOT_TOKEN lines and `api.telegram.org/bot<token>/…`
+  // URLs print; the `bot` in the URL is kept.
+  { name: 'telegram_bot_token', regex: /(?<=\b|\bbot)[0-9]{6,16}:A[A-Za-z0-9_-]{34}(?![\w-])/g },
+  { name: 'jwt',            regex: /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?!\w)/g },
+  // A PGP secret key is armored as `PRIVATE KEY BLOCK`, and an encrypted
+  // PKCS#8 key as `ENCRYPTED PRIVATE KEY`. Output cut before the END line (`head
+  // -5 key.pem`, a tool's own limit) still holds key material, so without an END
+  // line the header lines and the full base64 lines after BEGIN go, plus a last line
+  // cut short at the end of the text. Each part is a whole line, so later text stays.
+  { name: 'private_key_pem', regex: /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN )[\s\S])*?-----END (?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----|(?:(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n)+[A-Za-z-]+: [^\r\n\\]*)*(?:(?:(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n)+[A-Za-z0-9+\/]{60,}={0,2}(?=[\s"'\\]|$))+(?:(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n)+[A-Za-z0-9+\/]{16,}={0,2}(?=(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n){0,4}(?:\\{0,3}["']|$)))?|(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n)+[A-Za-z0-9+\/]{16,}={0,2}(?=(?:(?:\\{1,3}r)?\\{1,3}n|\r?\n){0,4}(?:\\{0,3}["']|$))))/g },
+  // API keys (`sk_`/`pk_`/`rk_`) and webhook signing secrets (`whsec_`, what
+  // `stripe listen` prints and STRIPE_WEBHOOK_SECRET holds), which forge events.
+  { name: 'stripe_key',      regex: /\b(?:(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{24,}|whsec_[A-Za-z0-9]{32,})\b/g },
+  // Square access tokens (`EAAA…`, older ones `sq0atp-…`) and OAuth application
+  // secrets (`sq0csp-…`, `sandbox-sq0csb-…`), with the lengths Gitleaks and
+  // TruffleHog use. `sq0idp-…` application IDs are public and stay. A `+`, `/` or
+  // `=` next to an `EAAA…` run means it is part of a longer base64 text.
+  { name: 'square_token',    regex: /(?<![+/])\bEAAA[A-Za-z0-9_-]{60}(?![\w+/=-])|\bsq0(?:atp-[A-Za-z0-9_-]{22}|cs[bp]-[A-Za-z0-9_-]{43})(?![\w-])/g },
+  { name: 'google_api_key',  regex: /\bAIza[0-9A-Za-z_-]{35}(?!\w)/g },
+  // Google OAuth 2.0 access tokens: `ya29.` + a base64url body, plus the
+  // `ya29.c.` form the GCE metadata server hands out. `gcloud auth
+  // print-access-token`, `curl -H "Authorization: Bearer …"` lines and token
+  // JSON print them; each grants an hour of the account's API access.
+  { name: 'google_oauth_token', regex: /\bya29\.(?:c\.)?[0-9A-Za-z_-]{20,}(?!\w)/g },
+  // Google OAuth client secrets (`GOCSPX-` + 28 base64url chars), which
+  // `client_secret_*.json` files, `.env` lines and token requests print.
+  { name: 'google_oauth_secret', regex: /\bGOCSPX-[A-Za-z0-9_-]{28}(?![\w-])/g },
+  // GitLab personal/project/group access tokens (`glpat-`), deploy tokens (`gldt-`),
+  // and runner authentication tokens (`glrt-` + 20 chars; newer routable tokens
+  // add dot-separated segments), CI/CD job tokens (`glcbt-`), trigger tokens
+  // (`glptt-`) and the other prefixes https://docs.gitlab.com/security/tokens/
+  // lists, Hugging Face user access tokens (`hf_` + 34 chars),
+  // npm access tokens (`npm_` + 36 chars) and Docker Hub personal and organization
+  // access tokens (`dckr_pat_` and `dckr_oat_` + 27 chars): credentials printed in config files, CLI commands
+  // (`glab`, `huggingface-cli`, `npm`, `docker login`), and env dumps.
+  { name: 'gitlab_token',    regex: /\bgl(?:pat|dt|rtr?|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat|oas)-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*(?!\w)/g },
+  { name: 'huggingface_token', regex: /\bhf_[A-Za-z0-9]{30,}\b/g },
+  // Replicate API tokens (`r8_`, 40 characters in all;
+  // https://replicate.com/docs/topics/security/api-tokens), which
+  // REPLICATE_API_TOKEN lines and `curl -H "Authorization: …"` commands print.
+  { name: 'replicate_token', regex: /\br8_[A-Za-z0-9_-]{37}(?![\w-])/g },
+  // PlanetScale service tokens (`pscale_tkn_`), OAuth tokens (`pscale_oauth_`)
+  // and database passwords (`pscale_pw_`), which `pscale … --service-token` and
+  // `mysql -p…` commands take as an argument with no key name next to them. mysql
+  // wants its password joined to `-p`, where there is no word boundary.
+  { name: 'planetscale_token', regex: /(?<=\b|-p)pscale_(?:tkn|oauth|pw)_[A-Za-z0-9_.=-]{32,}(?!\w)/g },
+  { name: 'npm_token',       regex: /\bnpm_[A-Za-z0-9]{36}\b/g },
+  { name: 'docker_pat',     regex: /\bdckr_[po]at_[A-Za-z0-9_-]{27,}(?!\w)/g },
+  // Linear personal API keys (`lin_api_` + 40 alphanumerics) and Notion
+  // integration tokens (`ntn_` + 46 alphanumerics, and the older `secret_` +
+  // 43): what `LINEAR_API_KEY=…` / `NOTION_TOKEN=…` lines, MCP server configs
+  // and `curl -H "Authorization: …"` commands print. Fixed lengths keep
+  // `secret_` words and short look-alikes out.
+  { name: 'linear_key',      regex: /\blin_api_[A-Za-z0-9]{40}(?!\w)/g },
+  { name: 'notion_token',    regex: /\b(?:ntn_[A-Za-z0-9]{46}|secret_[A-Za-z0-9]{43})(?!\w)/g },
+  // Brevo (formerly Sendinblue) API keys (`xkeysib-`) and SMTP keys
+  // (`xsmtpsib-`), both + 64 hex + `-` + 16 alphanumerics, which BREVO_API_KEY
+  // lines, mailer configs and `curl -H 'api-key: …'` commands print.
+  { name: 'brevo_key',       regex: /\bx(?:key|smtp)sib-[a-f0-9]{64}-[A-Za-z0-9]{16}(?!\w)/g },
+  // SendGrid API keys (`SG.` + 22 + `.` + 43 base64url chars), DigitalOcean
+  // personal access, OAuth and refresh tokens (`dop_v1_`/`doo_v1_`/`dor_v1_` +
+  // 64 hex) and Shopify Admin API, app and shared-secret tokens (`shpat_`,
+  // `shpca_`, `shppa_`, `shpss_` + 32 hex): what `doctl`, the Shopify CLI and
+  // `.env` dumps print.
+  { name: 'sendgrid_key',    regex: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![\w-])/g },
+  { name: 'digitalocean_token', regex: /\bdo[opr]_v1_[a-f0-9]{64}\b/g },
+  { name: 'shopify_token',   regex: /\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b/g },
+  // PyPI API tokens: `pypi-` + a base64url macaroon whose header always
+  // starts `AgE` (pypi.org and test.pypi.org alike), printed by `twine`,
+  // `uv publish` and `~/.pypirc` dumps. Real tokens run past 150 characters.
+  { name: 'pypi_token',      regex: /\bpypi-AgE[A-Za-z0-9_-]{50,}(?!\w)/g },
+  // RubyGems API keys (`rubygems_` + 48 hex, as rubygems.org generates them),
+  // which GEM_HOST_API_KEY lines and `~/.gem/credentials` dumps print.
+  { name: 'rubygems_key',    regex: /\brubygems_[a-f0-9]{48}(?!\w)/g },
+  // Databricks personal access tokens (`dapi` + 32 hex, sometimes with a
+  // `-<digit>` suffix) that DATABRICKS_TOKEN, `~/.databrickscfg` and
+  // `databricks tokens create` print, and HashiCorp Vault service and batch
+  // tokens (`hvs.` + 90-120 and `hvb.` + 138-300 base64url chars) that
+  // VAULT_TOKEN, `~/.vault-token` and `vault login` / `vault token create`
+  // print.
+  { name: 'databricks_token', regex: /\bdapi[a-f0-9]{32}(?:-\d)?(?!\w)/g },
+  { name: 'vault_token',     regex: /\b(?:hvs\.[\w-]{90,120}|hvb\.[\w-]{138,300})(?![\w-])/g },
+  // Two OpenAI-compatible providers this project onboards users for
+  // (src/shared/openai-compat-presets.ts): NVIDIA NIM issues `nvapi-` keys and
+  // Runcrate issues `rc_live_` keys. Both presets tell the user the prefix in
+  // their installer hint, and neither was claimed by openai_key (`sk-`), so a
+  // key pasted into a session (or printed by a `curl`/`.env` dump) was stored
+  // verbatim. 32+ trailing chars keeps short placeholders out.
+  { name: 'nvidia_nim_key',  regex: /\bnvapi-[A-Za-z0-9_-]{32,}(?!\w)/g },
+  { name: 'runcrate_key',    regex: /\brc_live_[A-Za-z0-9_-]{24,}(?!\w)/g },
+  // Cloudflare global API keys (`cfk_`), user API tokens (`cfut_`) and account
+  // API tokens (`cfat_`): 40 characters plus a checksum
+  // (https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/),
+  // which CLOUDFLARE_API_TOKEN lines and `curl` commands print.
+  { name: 'cloudflare_token', regex: /\bcf(?:k|ut|at)_[A-Za-z0-9_-]{40,}(?!\w)/g },
+  // Netlify personal access, CLI and OAuth tokens (`nfp_`, `nfc_`, `nfo_` + 36
+  // characters; https://answers.netlify.com/t/change-to-the-netlify-authentication-token-format/106146),
+  // which NETLIFY_AUTH_TOKEN lines and `netlify deploy --auth …` commands print.
+  // The digit keeps out long snake_case names such as `nfc_…` kernel functions.
+  { name: 'netlify_token', regex: /\bnf[cop]_(?=[A-Za-z_]{0,35}\d)[A-Za-z0-9_]{36}(?!\w)/g },
+  // Vercel personal access, integration, app access, app refresh and AI Gateway
+  // tokens (`vcp_`, `vci_`, `vca_`, `vcr_`, `vck_`;
+  // https://vercel.com/changelog/new-token-formats-and-secret-scanning), which
+  // VERCEL_TOKEN lines and `vercel --token …` commands print. Vercel gives no
+  // length, so the floor is the 24 characters its tokens without a prefix have.
+  { name: 'vercel_token', regex: /\bvc[ipark]_[A-Za-z0-9]{24,}(?!\w)/g },
+  // Tailscale keys: the type, an id and the secret, as in
+  // `tskey-auth-<id>-<secret>`
+  // (https://tailscale.com/docs/reference/key-prefixes), which `tailscale up
+  // --auth-key=…` commands, TS_AUTHKEY lines and Compose files print.
+  { name: 'tailscale_key', regex: /\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}(?!\w)/g },
+  // Groq API keys (`gsk_` + 52 alphanumerics) and xAI API keys (`xai-` + 80
+  // chars): LLM provider keys that `.env` files, `export GROQ_API_KEY=…` /
+  // `XAI_API_KEY=…` lines and `curl -H "Authorization: Bearer …"` commands
+  // print. Neither prefix is claimed by openai_key, so they stayed in the text.
+  { name: 'groq_key',        regex: /\bgsk_[A-Za-z0-9]{52}(?!\w)/g },
+  { name: 'xai_key',         regex: /\bxai-[A-Za-z0-9_]{80}(?!\w)/g },
+  // Perplexity API keys (`pplx-` + 48 alphanumerics): an LLM provider key
+  // that `.env` files, `export PERPLEXITY_API_KEY=…` lines and `curl -H
+  // "Authorization: Bearer …"` commands print. The prefix is not claimed by
+  // openai_key, and Perplexity model ids share it (`pplx-embed-v1-4b`), so
+  // the fixed 48-char alphanumeric body keeps the model ids out.
+  { name: 'perplexity_key',  regex: /\bpplx-[A-Za-z0-9]{48}(?!\w)/g },
+  // Supabase personal access tokens (`sbp_` + 40 hex, what `supabase login`
+  // stores and SUPABASE_ACCESS_TOKEN holds), Supabase project secret keys
+  // (`sb_secret_`, which replace the service_role JWT; `sb_publishable_` keys
+  // are public and stay readable) and Sentry auth tokens: personal ones (`sntryu_` + 64 hex) and organization ones (`sntrys_` + a base64
+  // payload + `_` + a 43-char base64 secret), which SENTRY_AUTH_TOKEN lines,
+  // `.sentryclirc` dumps and source-map upload commands print.
+  { name: 'supabase_token',  regex: /\b(?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,})(?!\w)/g },
+  { name: 'sentry_token',    regex: /\b(?:sntryu_[a-f0-9]{64}(?!\w)|sntrys_[A-Za-z0-9+\/]{20,}={0,2}_[A-Za-z0-9+\/]{43}(?![\w+\/]))/g },
+  // Grafana tokens: service account tokens (`glsa_` + 32 alphanumerics + `_`
+  // + an 8-hex checksum) and Grafana Cloud access policy / API tokens (`glc_`
+  // + a base64 payload), which GRAFANA_TOKEN / GRAFANA_SERVICE_ACCOUNT_TOKEN
+  // lines, Terraform provider configs and `curl -H "Authorization: Bearer …"`
+  // commands print. Postman API keys (`PMAK-` + 24 hex + `-` + 34 hex), which
+  // POSTMAN_API_KEY lines and `newman` / `postman` CLI commands print.
+  { name: 'grafana_token',   regex: /\b(?:glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}(?!\w)|glc_[A-Za-z0-9+\/]{32,400}={0,2}(?![\w+\/=]))/g },
+  { name: 'postman_key',     regex: /\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}(?!\w)/g },
+  // New Relic user API keys (`NRAK-` + 27 characters), which `newrelic profile
+  // add --apiKey …` and `curl -H 'Api-Key: …'` commands print.
+  { name: 'new_relic_key', regex: /\bNRAK-[A-Za-z0-9]{27}(?!\w)/g },
+  // Figma personal access tokens (`figd_` + 40 or more chars), which
+  // FIGMA_API_KEY lines, Figma MCP server configs and `X-Figma-Token`
+  // headers print.
+  { name: 'figma_token', regex: /\bfigd_[A-Za-z0-9_-]{40,}(?!\w)/g },
+  // Airtable personal access tokens (`pat` + 14 alphanumerics + `.` + 64 hex),
+  // which AIRTABLE_API_KEY lines and Airtable MCP server configs print.
+  { name: 'airtable_token', regex: /\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}(?!\w)/g },
+  // Pulumi access tokens (`pul-` + 40 hex), which PULUMI_ACCESS_TOKEN lines,
+  // `pulumi login` output and CI configs print. Doppler tokens, which
+  // DOPPLER_TOKEN lines and `doppler configure` dumps print, in the formats
+  // https://docs.doppler.com/reference/auth-token-formats lists; a service
+  // token (`dp.st.`) can name its config before the body.
+  { name: 'pulumi_token',    regex: /\bpul-[a-f0-9]{40}(?!\w)/g },
+  { name: 'doppler_token',   regex: /\bdp\.(?:(?:pt|ct|sa|said|scim|audit)\.|st\.(?:[a-z0-9_-]{2,35}\.)?)[A-Za-z0-9]{40,44}(?!\w)/g },
+  // Heroku API keys in the current format (`HRKU-AA` + 58 characters), which
+  // HEROKU_API_KEY lines, `heroku auth:token` output and ~/.netrc dumps print.
+  // Atlassian API tokens (`ATATT3` + 186 characters), which JIRA_API_TOKEN /
+  // CONFLUENCE_API_TOKEN lines and `acli` / `curl -u user:token` commands print.
+  { name: 'heroku_key',      regex: /\bHRKU-AA[0-9A-Za-z_-]{58}(?![\w-])/g },
+  { name: 'atlassian_token', regex: /\bATATT3[A-Za-z0-9_=-]{186}(?![\w=-])/g },
+  // Incoming webhook URLs carry their secret in the path, so anyone holding
+  // one can post to the channel: Slack (`hooks.slack.com/services/T…/B…/…`,
+  // plus workflow and trigger URLs) and Discord (`discord.com/api/webhooks/
+  // <id>/<token>`, discordapp.com and the ptb/canary hosts too), as printed by
+  // `.env` dumps, CI configs and `curl -X POST` commands. Only the last path
+  // segment is replaced, so the host and the workspace/channel ids stay
+  // readable. The host must start the URL's host part (after `//`, `@`, or a
+  // non-URL character), so `example.com/hooks.slack.com/…` keeps its path, and
+  // it matches in any letter case, as DNS does; the path stays case-sensitive.
+  { name: 'slack_webhook',   regex: new RegExp(String.raw`(?<=${webhookHost(String.raw`hooks\.slack\.com`)}\/(?:services|workflows|triggers)\/T[A-Z0-9]+\/[A-Z0-9]+\/(?:[0-9]+\/)?)[A-Za-z0-9]{20,}(?!\w)`, 'g') },
+  { name: 'discord_webhook', regex: new RegExp(String.raw`(?<=${webhookHost(String.raw`(?:(?:ptb|canary)\.)?discord(?:app)?\.com`)}\/api\/(?:v\d+\/)?webhooks\/[0-9]{17,20}\/)[A-Za-z0-9_-]{60,}(?![\w-])`, 'g') },
   // claude-mem's own credentials: server API keys (`cmem_` + 43 base64url
   // chars, server-bootstrap.ts createRawApiKey) and cmem.ai Pro memory keys.
   { name: 'claude_mem_key',  regex: /\bcmem_[A-Za-z0-9_-]{32,}|\bcm_pro_[A-Za-z0-9_-]{8,}/g },
+].map(matchAfterEscapedWhitespace);
+
+// Generic, lower-confidence built-ins (issue #4745): credentials that carry no
+// vendor prefix. Opt-in on top of redaction (CLAUDE_MEM_REDACT_GENERIC_ENABLED,
+// default off), and run LAST so a vendor-shaped value is claimed by its
+// specific pattern above and keeps that marker; GENERIC_VALUE bounds false
+// positives. Each can still be turned off by name via
+// CLAUDE_MEM_REDACT_DISABLED_BUILTINS.
+export const GENERIC_REDACTION_PATTERNS: RedactionPattern[] = [
+  // `pwd` only as a suffix (`DB_PWD`, `MYSQL_PWD`): the bare `PWD` and
+  // `OLDPWD` environment variables hold a working directory, not a secret.
+  { name: 'generic_password', regex: genericBuiltinRegex(keyedLookbehind(String.raw`\b(?:\w*_?(?:password|passwd)|\w+_pwd)`)) },
+  { name: 'generic_token',    regex: GENERIC_TOKEN_REGEX },
+  { name: 'bearer_token',     regex: genericBuiltinRegex(`(?<=\\bAuthorization${OPTIONAL_QUOTE}${BOUNDED_SPACE}:${BOUNDED_SPACE}${OPTIONAL_QUOTE}Bearer${BOUNDED_SPACE})`) },
+  // `Authorization: Basic …` carries base64(user:password), a password anyone
+  // can decode, as in `curl -H "Authorization: Basic dXNlcjpodW50ZXIy"`.
+  { name: 'basic_auth',       regex: genericBuiltinRegex(`(?<=\\bAuthorization${OPTIONAL_QUOTE}${BOUNDED_SPACE}:${BOUNDED_SPACE}${OPTIONAL_QUOTE}Basic${BOUNDED_SPACE})`) },
+].map(matchAfterEscapedWhitespace);
+
+const BUILTIN_COMPILED_PATTERNS: CompiledRedactionPattern[] = BUILTIN_REDACTION_PATTERNS.map((pattern) => ({
+  ...pattern,
+  prefilter: REDACTION_PREFILTERS[pattern.name],
+}));
+
+const GENERIC_COMPILED_PATTERNS: CompiledRedactionPattern[] = GENERIC_REDACTION_PATTERNS.map((pattern) => ({
+  ...pattern,
+  prefilter: REDACTION_PREFILTERS[pattern.name],
+}));
+
+// Commands that print a credential as a bare value with no key name, so no
+// text pattern above can see it: the output of `gh auth token` is just the
+// token. When a captured shell command matches, the whole tool response is
+// replaced by CREDENTIAL_READER_MARKER (see redactCredentialReaderResponse).
+// SEGMENT stays inside one command (`[^|;&\n]`) and is capped, so a long
+// command line cannot make the scan expensive.
+export const CREDENTIAL_READER_PATTERN_NAME = 'credential_reader_output';
+export const CREDENTIAL_READER_MARKER = `<redacted type='${CREDENTIAL_READER_PATTERN_NAME}'/>`;
+const SEGMENT = String.raw`[^|;&\n]{0,500}`;
+const GAP = String.raw`[ \t]+`;
+// Options before the subcommand, each with an optional value: `op --account work read`.
+// At most 20, more than any of these programs has: without a limit, a line that
+// repeats the program name rescans the rest each time (0.8 s for 120 KB).
+const OPTIONS = String.raw`(?:${GAP}-[^\s|;&]+(?:${GAP}[^\s|;&-][^\s|;&]*)?){0,20}`;
+/** `program` run by name or path, in any letter case (Windows ignores case), then `rest`. */
+function reader(program: string, rest: string): RegExp {
+  return new RegExp(String.raw`(?<![\w.-])${program}(?:\.exe)?${rest}`, 'i');
+}
+const CREDENTIAL_READER_COMMANDS: RegExp[] = [
+  // `-w` prints only the password, `-g` prints it to stderr.
+  reader('security', String.raw`${OPTIONS}${GAP}find-(?:generic|internet)-password\b(?=${SEGMENT}\s-[a-z]*[wg]\b)`),
+  reader('gh', String.raw`${OPTIONS}${GAP}auth${GAP}token\b`),
+  reader('aws', String.raw`\s${SEGMENT}\bsecretsmanager${GAP}get-secret-value\b`),
+  reader('aws', String.raw`\s${SEGMENT}\bssm${GAP}get-parameters?(?:-by-path)?\b(?=${SEGMENT}--with-decryption\b)`),
+  // The access key id is no secret and `aws_access_key` covers it.
+  reader('aws', String.raw`\s${SEGMENT}\bconfigure${GAP}get\b${SEGMENT}aws_(?:secret_access_key|session_token)\b`),
+  reader('aws', String.raw`\s${SEGMENT}\becr(?:-public)?${GAP}get-(?:login-password|authorization-token)\b`),
+  reader('aws', String.raw`\s${SEGMENT}\bcodeartifact${GAP}get-authorization-token\b`),
+  reader('gcloud', String.raw`\s${SEGMENT}\bsecrets${GAP}versions${GAP}access\b`),
+  reader('az', String.raw`\s${SEGMENT}\bkeyvault${GAP}secret${GAP}show\b`),
+  // Access keys of storage, Cosmos DB, Redis, Service Bus, … accounts, and the
+  // admin password of a container registry.
+  reader('az', String.raw`\s${SEGMENT}(?<![\w-])(?:keys${GAP}list|list-keys|show-connection-string|acr${GAP}credential${GAP}show)(?![\w-])`),
+  reader('op', String.raw`${OPTIONS}${GAP}read\b`),
+  // Without `--reveal` a password field prints as a placeholder.
+  reader('op', String.raw`${OPTIONS}${GAP}item${GAP}get\b(?=${SEGMENT}\s--reveal\b)`),
+  reader('bw', String.raw`${OPTIONS}${GAP}get${GAP}(?:item|notes|password|totp)\b`),
+  reader('doppler', String.raw`${OPTIONS}${GAP}secrets${GAP}(?:get\b|download\b(?=${SEGMENT}--no-file\b))`),
+  reader('secret-tool', String.raw`${GAP}lookup\b`),
+  reader('vault', String.raw`${OPTIONS}${GAP}(?:read|kv${OPTIONS}${GAP}get)\b`),
+  reader('(?:kubectl|oc)', String.raw`\s${SEGMENT}\bget\s${SEGMENT}(?<![\w-])secrets?(?![\w-])`),
+  // `config view` prints REDACTED for keys and tokens unless `--raw` is given.
+  reader('(?:kubectl|oc)', String.raw`${OPTIONS}${GAP}config${GAP}view\b(?=${SEGMENT}\s--raw\b)`),
+  reader('sops', String.raw`(?:\s${SEGMENT})?\s(?:decrypt|--decrypt|-d)(?![\w-])`),
+  reader('ansible-vault', String.raw`${GAP}view\b`),
+  reader('(?:go|l)?pass', String.raw`${GAP}show\b`),
+  // `git credential fill` and a helper's own `get`, such as `git credential-osxkeychain get`.
+  reader('git', String.raw`${OPTIONS}${GAP}credential(?:${GAP}fill|-[\w-]+${GAP}get)\b`),
+  reader('heroku', String.raw`${GAP}config(?::get)?(?![\w:.-])`),
 ];
 
-// Measured in UTF-16 code units (string.length). Bounds the regex work per
-// field. Redaction fails closed: a field over the cap is replaced whole by an
-// oversize marker rather than stored unscanned (see the "Limits" section of
-// docs/public/usage/auto-redaction.mdx).
+/** True when the shell command prints a credential that no text pattern can recognize. */
+export function isCredentialReaderCommand(command: string): boolean {
+  // A continued line (`\` in Bash, a backtick in PowerShell, `^` in cmd) is one command.
+  const line = command.replace(/[\\`^]\r?\n/g, ' ');
+  // Quotes can hold a command (`sh -c "gh auth token"`) or one value with
+  // spaces (`op --account "My Team" read`), so both readings are checked.
+  const quotedAsCommand = line.replace(/["']/g, '');
+  const quotedAsValue = line.replace(/"([^"]*)"|'([^']*)'/g, (_, a, b) => (a ?? b).replace(/[\s|;&]/g, '_'));
+  return CREDENTIAL_READER_COMMANDS.some((pattern) => pattern.test(quotedAsCommand) || pattern.test(quotedAsValue));
+}
+
+/**
+ * The marker standing in for the whole response of a credential-reader
+ * command, or null when the command is not one, redaction is off, or the
+ * `credential_reader_output` built-in is disabled by name.
+ */
+export function redactCredentialReaderResponse(command: string, config: RedactionConfig): string | null {
+  if (!config.enabled || config.disabledBuiltinPatterns?.includes(CREDENTIAL_READER_PATTERN_NAME)) return null;
+  return isCredentialReaderCommand(command) ? CREDENTIAL_READER_MARKER : null;
+}
+
+// Measured in UTF-16 code units (string.length). Bounds the text one regex pass
+// sees: a longer field is scanned in overlapping windows of this size (see the
+// "Limits" section of docs/public/usage/auto-redaction.mdx).
 const MAX_INPUT_CHARS = 1024 * 1024;
-export const OVERSIZE_MARKER = "<redacted type='oversize'/>";
+
+// How far each window reaches back into the one before it. Far longer than any
+// fixed-length built-in match (the longest is the 400-character Grafana Cloud
+// token), so a secret cut by one window's end is whole in the next.
+const OVERLAP_CHARS = 64 * 1024;
+
+// Room for the key name or URL a lookbehind needs before a match. The
+// built-ins' key names and spacing stay under about 100 characters.
+const MATCH_CONTEXT_CHARS = 1024;
+
+/** One match in an oversize field. A lower priority wins the marker name on overlap. */
+interface MatchSpan {
+  start: number;
+  end: number;
+  name: string;
+  priority: number;
+}
+
+// redactSensitive runs once per captured field (the tag-stripping choke
+// point) and once per string in a structured payload, so custom patterns are
+// compiled once per regex source rather than on every call, and a pattern
+// that does not compile (or has no name) warns once instead of on every field
+// until settings.json is fixed. Same approach as CLAUDE_MEM_SKIP_BASH_PATTERNS
+// (src/shared/shell-command-skip.ts). A cached `null` marks an invalid regex.
+// Entries are added only per distinct pattern source written into settings.
+const customPatternCache = new Map<string, RegExp | null>();
+const warnedCustomPatterns = new Set<string>();
+
+function warnCustomPatternOnce(key: string, warn: () => void): void {
+  if (warnedCustomPatterns.has(key)) return;
+  warnedCustomPatterns.add(key);
+  warn();
+}
+
+function compileCustomPattern(name: string, source: string): RegExp | null {
+  const cached = customPatternCache.get(source);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null = null;
+  try {
+    compiled = new RegExp(source, 'g');
+  } catch (error) {
+    warnCustomPatternOnce(`invalid\0${source}`, () =>
+      logger.warn('REDACT', `custom pattern "${name}" is not a valid regex, so nothing is being redacted for it`, { name },
+        error instanceof Error ? error : new Error(String(error))));
+  }
+  customPatternCache.set(source, compiled);
+  return compiled;
+}
+
+/** The patterns this configuration runs, in order: custom, vendor built-ins, then generic. */
+function activePatterns(config: RedactionConfig): CompiledRedactionPattern[] {
+  const patterns: CompiledRedactionPattern[] = [];
+  for (const cp of config.customPatterns ?? []) {
+    if (!cp.name || cp.name.length === 0) {
+      warnCustomPatternOnce(`nameless\0${cp.regex}`, () =>
+        logger.warn('REDACT', 'custom pattern has no name, so nothing is being redacted for it', undefined, { pattern: cp }));
+      continue;
+    }
+    const regex = compileCustomPattern(cp.name, cp.regex);
+    if (regex) patterns.push({ name: cp.name, regex });
+  }
+  patterns.push(...BUILTIN_COMPILED_PATTERNS);
+  if (config.genericEnabled) patterns.push(...GENERIC_COMPILED_PATTERNS);
+  const disabled = new Set(config.disabledBuiltinPatterns ?? []);
+  return disabled.size > 0 ? patterns.filter((pattern) => !disabled.has(pattern.name)) : patterns;
+}
 
 export function redactSensitive(input: string, config: RedactionConfig): RedactionResult {
   if (!config.enabled || input.length === 0) {
     return { redacted: input, counts: {}, oversize: false };
   }
 
-  if (input.length > MAX_INPUT_CHARS) {
-    logger.warn('REDACT', 'field exceeds the 1M-char redaction cap; replaced by an oversize marker', undefined, {
-      inputLength: input.length,
-    });
-    return { redacted: OVERSIZE_MARKER, counts: { oversize: 1 }, oversize: true };
-  }
-
-  const disabled = new Set(config.disabledBuiltinPatterns ?? []);
+  const patterns = activePatterns(config);
+  const oversize = input.length > MAX_INPUT_CHARS;
   const counts: Record<string, number> = {};
-  let working = input;
-
-  const compiledCustom: RedactionPattern[] = [];
-  for (const cp of config.customPatterns ?? []) {
-    if (!cp.name || cp.name.length === 0) {
-      logger.warn('REDACT', 'custom pattern skipped: missing name', undefined, { pattern: cp });
-      continue;
-    }
-    try {
-      compiledCustom.push({ name: cp.name, regex: new RegExp(cp.regex, 'g') });
-    } catch (error) {
-      logger.warn('REDACT', 'custom pattern skipped: invalid regex', { name: cp.name }, error instanceof Error ? error : new Error(String(error)));
-    }
-  }
-
-  const allPatterns: RedactionPattern[] = [...compiledCustom, ...BUILTIN_REDACTION_PATTERNS];
+  const marker = (name: string): string => {
+    counts[name] = (counts[name] ?? 0) + 1;
+    return `<redacted type='${name}'/>`;
+  };
 
   // Every match is redacted: there is no match cap, so a field with many
   // secrets never lets the tail through.
-  for (const pattern of allPatterns) {
-    if (disabled.has(pattern.name)) continue;
-    pattern.regex.lastIndex = 0;
-    working = working.replace(pattern.regex, () => {
-      counts[pattern.name] = (counts[pattern.name] ?? 0) + 1;
-      return `<redacted type='${pattern.name}'/>`;
-    });
+  let redacted = input;
+  if (oversize) {
+    redacted = replaceSpans(input, collectOversizeSpans(input, patterns), marker);
+  } else {
+    for (const pattern of patterns) {
+      if (pattern.prefilter && !pattern.prefilter(redacted)) continue;
+      pattern.regex.lastIndex = 0;
+      redacted = redacted.replace(pattern.regex, () => marker(pattern.name));
+    }
   }
 
   if (config.logMatches && Object.keys(counts).length > 0) {
     logger.debug('REDACT', 'patterns matched', undefined, { counts });
   }
 
-  return { redacted: working, counts, oversize: false };
+  return { redacted, counts, oversize };
+}
+
+/**
+ * Every match in a field over the cap, at its position in the whole field.
+ * Nothing is written until all windows are scanned, so no window edge can cut a
+ * secret in two.
+ */
+function collectOversizeSpans(input: string, patterns: readonly CompiledRedactionPattern[]): MatchSpan[] {
+  const spans: MatchSpan[] = [];
+  const pemPriority = patterns.findIndex((pattern) => pattern.name === 'private_key_pem');
+  if (pemPriority !== -1) spans.push(...findPemSpans(input, pemPriority));
+
+  const step = MAX_INPUT_CHARS - OVERLAP_CHARS;
+  for (let offset = 0; ; offset += step) {
+    const windowText = input.slice(offset, offset + MAX_INPUT_CHARS);
+    const isLastWindow = offset + MAX_INPUT_CHARS >= input.length;
+    patterns.forEach((pattern, priority) => {
+      if (pattern.prefilter && !pattern.prefilter(windowText)) return;
+      // matchAll copies the regex and steps past empty matches by itself.
+      for (const match of windowText.matchAll(pattern.regex)) {
+        if (match[0].length === 0) continue;
+        const start = offset + match.index;
+        let end = start + match[0].length;
+        // A match cut by the window's end that is too long for the next window
+        // to see whole (a giant cookie header). Fail closed: take the rest of
+        // its line.
+        if (!isLastWindow && match.index + match[0].length === windowText.length && match.index < step + MATCH_CONTEXT_CHARS) {
+          const lineEnd = input.indexOf('\n', end);
+          end = lineEnd === -1 ? input.length : lineEnd;
+        }
+        spans.push({ start, end, name: pattern.name, priority });
+      }
+    });
+    if (isLastWindow) return spans;
+  }
+}
+
+/**
+ * Private-key blocks in an oversize field, which can be longer than a window.
+ * A header with no END redacts to the end of the field.
+ */
+function findPemSpans(input: string, priority: number): MatchSpan[] {
+  const spans: MatchSpan[] = [];
+  const label = '(?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----';
+  const header = new RegExp(`-----BEGIN ${label}`, 'g');
+  const footer = new RegExp(`-----END ${label}`, 'g');
+  for (let begin = header.exec(input); begin; begin = header.exec(input)) {
+    footer.lastIndex = header.lastIndex;
+    const end = footer.exec(input) ? footer.lastIndex : input.length;
+    spans.push({ start: begin.index, end, name: 'private_key_pem', priority });
+    header.lastIndex = end;
+  }
+  return spans;
+}
+
+/** Write one marker per group of overlapping spans, keeping the text between them. */
+function replaceSpans(input: string, spans: MatchSpan[], marker: (name: string) => string): string {
+  spans.sort((a, b) => a.start - b.start);
+  const merged: MatchSpan[] = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (!last || span.start >= last.end) {
+      merged.push({ ...span });
+      continue;
+    }
+    last.end = Math.max(last.end, span.end);
+    if (span.priority < last.priority) {
+      last.name = span.name;
+      last.priority = span.priority;
+    }
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of merged) {
+    parts.push(input.slice(cursor, span.start), marker(span.name));
+    cursor = span.end;
+  }
+  parts.push(input.slice(cursor));
+  return parts.join('');
 }
 
 /**
@@ -115,30 +817,36 @@ interface RedactionSettings {
   CLAUDE_MEM_REDACT_DISABLED_BUILTINS: string;
   CLAUDE_MEM_REDACT_CUSTOM_PATTERNS: string;
   CLAUDE_MEM_REDACT_LOG_MATCHES: string;
+  CLAUDE_MEM_REDACT_GENERIC_ENABLED: string;
   [key: string]: string;
 }
 
-function safeParseCustomPatterns(raw: string): { name: string; regex: string }[] {
-  if (!raw || raw.trim() === '') return [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      logger.warn('REDACT', 'CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring');
+// settings.json is hand-edited JSON, so the patterns may be saved as a JSON
+// array as well as the JSON text of one (an env override is always text).
+function safeParseCustomPatterns(raw: unknown): { name: string; regex: string }[] {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      logger.warn('REDACT', 'failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON',
+        undefined, error instanceof Error ? error : new Error(String(error)));
       return [];
     }
-    return parsed.filter((p) => p && typeof p.name === 'string' && typeof p.regex === 'string');
-  } catch (error) {
-    logger.warn('REDACT', 'failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON',
-      undefined, error instanceof Error ? error : new Error(String(error)));
+  }
+  if (!Array.isArray(parsed)) {
+    logger.warn('REDACT', 'CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring');
     return [];
   }
+  return parsed.filter((p) => p && typeof p.name === 'string' && typeof p.regex === 'string');
 }
 
 export function loadRedactionConfig(settings: Partial<RedactionSettings>): RedactionConfig {
   // Defensive: every field is read with a `?? ''` fallback so a settings
   // file written before Task 6 registered the defaults (or hand-edited to
-  // drop a key) cannot crash the worker. `enabled` defaults to false, which
-  // is also the documented user-facing default.
+  // drop a key) cannot crash the worker. The shipped default (on) comes from
+  // SettingsDefaultsManager, which fills a missing key before this runs.
   return {
     enabled: settings.CLAUDE_MEM_REDACT_ENABLED === 'true',
     disabledBuiltinPatterns: (settings.CLAUDE_MEM_REDACT_DISABLED_BUILTINS ?? '')
@@ -147,6 +855,7 @@ export function loadRedactionConfig(settings: Partial<RedactionSettings>): Redac
       .filter(Boolean),
     customPatterns: safeParseCustomPatterns(settings.CLAUDE_MEM_REDACT_CUSTOM_PATTERNS ?? '[]'),
     logMatches: settings.CLAUDE_MEM_REDACT_LOG_MATCHES === 'true',
+    genericEnabled: settings.CLAUDE_MEM_REDACT_GENERIC_ENABLED === 'true',
   };
 }
 
@@ -190,11 +899,10 @@ function isUnreadableSettings(text: string | null): text is string {
 
 /**
  * A settings.json that does not parse makes every reader fall back to the
- * defaults, and the default is redaction off. When the user had asked for
- * redaction (the last configuration that loaded, or the broken file's own
- * text), keep redacting instead: with that last configuration, or the
- * built-in patterns. An explicit CLAUDE_MEM_REDACT_ENABLED=false in the
- * environment still wins.
+ * defaults, which redact with the built-in patterns only. When the user had
+ * asked for redaction (the last configuration that loaded, or the broken
+ * file's own text), keep that last configuration, custom patterns included.
+ * An explicit CLAUDE_MEM_REDACT_ENABLED=false in the environment still wins.
  */
 function configForUnreadableSettings(settingsPath: string, text: string, loaded: RedactionConfig): RedactionConfig {
   if (process.env.CLAUDE_MEM_REDACT_ENABLED === 'false') return loaded;
@@ -221,7 +929,7 @@ export function getRedactionConfig(settingsPath: string = USER_SETTINGS_PATH): R
   // multi-tenant deployments have them.
   const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
   const loaded = loadRedactionConfig(settings as unknown as Partial<RedactionSettings>);
-  const text = loaded.enabled ? null : readSettingsText(settingsPath);
+  const text = readSettingsText(settingsPath);
   if (isUnreadableSettings(text)) {
     cachedConfig = configForUnreadableSettings(settingsPath, text, loaded);
   } else {
@@ -237,6 +945,95 @@ export function redactForLog(text: string): string {
   return redactSensitive(text, getRedactionConfig()).redacted;
 }
 
+/** The start of `text` for a log line. Redacted before the cut, so a secret that crosses it is still recognized. */
+export function redactedLogPreview(text: string, maxCharacters: number): string {
+  const safeText = redactForLog(text);
+  return safeText.length > maxCharacters ? `${safeText.substring(0, maxCharacters)}...` : safeText;
+}
+
+// A structured payload holds the key and the value apart
+// (`{client_secret: "…"}`), so the text patterns, which anchor on `key=`,
+// never see them together; this pairs them again for the generic group.
+// The password keys follow the generic_password text pattern: any key ending
+// in `password`/`passwd` (`dbPassword`, `PGPASSWORD`) and `pwd` only as a
+// suffix (`MYSQL_PWD`), so `{"MYSQL_PWD": "…"}` is caught like `MYSQL_PWD=…`.
+const GENERIC_PASSWORD_KEY = /(?:password|passwd)$|\w_pwd$/i;
+const GENERIC_TOKEN_KEY = /(?:^|_)(?:secret|token|api_key)$/i;
+const WHOLE_GENERIC_VALUE = new RegExp(`^${GENERIC_VALUE_CLASS}{8,}$`);
+
+function genericMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (!config.genericEnabled) return null;
+  const name = GENERIC_PASSWORD_KEY.test(key) ? 'generic_password'
+    : GENERIC_TOKEN_KEY.test(key) ? 'generic_token'
+    : null;
+  if (!name) return null;
+  if (config.disabledBuiltinPatterns?.includes(name)) return null;
+  if (!WHOLE_GENERIC_VALUE.test(value) || !/[A-Za-z]/.test(value)) return null;
+  return `<redacted type='${name}'/>`;
+}
+
+// The bearer_token text pattern anchors on `Authorization: Bearer …`, so a
+// header object like `{"headers": {"Authorization": "Bearer …"}}` needs the
+// key paired with the value again. As in text, only the token after `Bearer`
+// is replaced: the same spacing is accepted around `Bearer`, and whatever
+// follows the token (trailing whitespace included) is kept, unanchored.
+const AUTHORIZATION_KEY = /^(?:proxy-)?authorization$/i;
+const KEYED_BEARER_VALUE = new RegExp(`^(${BOUNDED_SPACE}Bearer${BOUNDED_SPACE})${GENERIC_VALUE}`, 'i');
+
+function bearerMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (!config.genericEnabled || config.disabledBuiltinPatterns?.includes('bearer_token')) return null;
+  if (!AUTHORIZATION_KEY.test(key)) return null;
+  const match = KEYED_BEARER_VALUE.exec(value);
+  return match ? `${match[1]}<redacted type='bearer_token'/>${value.slice(match[0].length)}` : null;
+}
+
+// The same pairing for the credentials of `{"Authorization": "Basic …"}`.
+const KEYED_BASIC_VALUE = new RegExp(`^(${BOUNDED_SPACE}Basic${BOUNDED_SPACE})${GENERIC_VALUE}`, 'i');
+
+function basicMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (!config.genericEnabled || config.disabledBuiltinPatterns?.includes('basic_auth')) return null;
+  if (!AUTHORIZATION_KEY.test(key)) return null;
+  const match = KEYED_BASIC_VALUE.exec(value);
+  return match ? `${match[1]}<redacted type='basic_auth'/>${value.slice(match[0].length)}` : null;
+}
+
+// The aws_session_token built-in anchors on `SessionToken: …`, so a payload
+// like `{"Credentials": {"SessionToken": "…"}}` needs the key paired with the
+// value again. Same key names and value floor as the text pattern; it is a
+// built-in, so it applies whether or not the generic group is on.
+const AWS_SESSION_TOKEN_KEY = /^(?:aws_session_token|SessionToken)$/i;
+const WHOLE_AWS_SESSION_TOKEN_VALUE = /^[A-Za-z0-9/+=]{100,}$/;
+
+function awsSessionTokenMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (config.disabledBuiltinPatterns?.includes('aws_session_token')) return null;
+  if (!AWS_SESSION_TOKEN_KEY.test(key) || !WHOLE_AWS_SESSION_TOKEN_VALUE.test(value)) return null;
+  return "<redacted type='aws_session_token'/>";
+}
+
+// The same pairing for the secret key of `{"Credentials": {"SecretAccessKey": "…"}}`.
+const AWS_SECRET_KEY_KEY = /^(?:aws_secret_access_key|SecretAccessKey)$/i;
+const WHOLE_AWS_SECRET_KEY_VALUE = /^[A-Za-z0-9/+=]{40}$/;
+
+function awsSecretKeyMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (config.disabledBuiltinPatterns?.includes('aws_secret_key')) return null;
+  if (!AWS_SECRET_KEY_KEY.test(key) || !WHOLE_AWS_SECRET_KEY_VALUE.test(value)) return null;
+  return "<redacted type='aws_secret_key'/>";
+}
+
+// The cookie_header text pattern anchors on `Cookie: …`, so a header object
+// like `{"headers": {"Cookie": "sessionid=…"}}` (or Node's `"set-cookie":
+// [...]` array) needs the key paired with the value again. It is a built-in,
+// so it applies whether or not the generic group is on, and it replaces the
+// whole value even when a vendor pattern matched part of it, so a later cookie
+// in the same header never stays readable.
+const COOKIE_KEY = /^(?:set-)?cookie$/i;
+
+function cookieMarkerForKeyedValue(key: string, value: string, config: RedactionConfig): string | null {
+  if (config.disabledBuiltinPatterns?.includes('cookie_header')) return null;
+  if (!COOKIE_KEY.test(key) || value.trim().length < 4) return null;
+  return "<redacted type='cookie_header'/>";
+}
+
 /**
  * The value with every string in it (object values and array items, at any
  * depth) redacted, while redaction is on; the caller's value is not mutated.
@@ -245,11 +1042,24 @@ export function redactForLog(text: string): string {
  */
 export function redactJsonStrings<T>(value: T, config: RedactionConfig = getRedactionConfig()): T {
   if (!config.enabled) return value;
-  const walk = (node: unknown): unknown => {
-    if (typeof node === 'string') return redactSensitive(node, config).redacted;
-    if (Array.isArray(node)) return node.map(walk);
+  const walk = (node: unknown, key?: string): unknown => {
+    if (typeof node === 'string') {
+      const cookieMarker = key === undefined ? null : cookieMarkerForKeyedValue(key, node, config);
+      if (cookieMarker) return cookieMarker;
+      const result = redactSensitive(node, config);
+      if (key === undefined || Object.keys(result.counts).length > 0) return result.redacted;
+      return awsSessionTokenMarkerForKeyedValue(key, node, config)
+        ?? awsSecretKeyMarkerForKeyedValue(key, node, config)
+        ?? bearerMarkerForKeyedValue(key, node, config)
+        ?? basicMarkerForKeyedValue(key, node, config)
+        ?? genericMarkerForKeyedValue(key, node, config)
+        ?? result.redacted;
+    }
+    // Array items carry no key of their own; only a cookie header's entries
+    // (Node's `set-cookie` array) keep the parent key for the pairing above.
+    if (Array.isArray(node)) return node.map((child) => walk(child, key !== undefined && COOKIE_KEY.test(key) ? key : undefined));
     if (node !== null && typeof node === 'object') {
-      return Object.fromEntries(Object.entries(node).map(([key, child]) => [key, walk(child)]));
+      return Object.fromEntries(Object.entries(node).map(([childKey, child]) => [childKey, walk(child, childKey)]));
     }
     return node;
   };
@@ -258,6 +1068,8 @@ export function redactJsonStrings<T>(value: T, config: RedactionConfig = getReda
 
 // Test helper — resets the cache so unit tests can re-stub settings.
 export function _resetRedactionConfigCache(): void {
+  customPatternCache.clear();
+  warnedCustomPatterns.clear();
   cachedConfig = null;
   cacheStamp = 0;
   lastLoadedConfig = null;

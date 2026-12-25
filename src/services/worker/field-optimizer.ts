@@ -16,12 +16,23 @@
  * the class of bug this whole change exists to remove:
  *  - one attempt per field, never a retry ladder;
  *  - a wall-clock timeout, so a hung compressor cannot stall the observer;
- *  - any failure — throw, timeout, empty, a reply cut off at the output-token
- *    limit, or output that still does not fit — falls through to the existing
- *    truncation, so an observation is degraded rather than lost.
+ *  - any failure — throw, timeout, empty, or a reply cut off at the
+ *    output-token limit — falls through to the existing truncation, so an
+ *    observation is degraded rather than lost;
+ *  - a reply that still does not fit once wrapped and JSON-encoded is kept,
+ *    not thrown away (its tokens are spent and it carries more of the field
+ *    than a raw cut would): its head and tail are kept and the cut is marked
+ *    `reason="condense-over-budget"`, sized so the prompt builder never cuts
+ *    it a second time (#5450).
  */
 
-import { OBS_PROMPT_FIELD_MAX_CHARS, stripImagePayloadsFromField } from '../../sdk/prompts.js';
+import {
+  OBS_PROMPT_FIELD_HEAD_RATIO,
+  OBS_PROMPT_FIELD_MAX_CHARS,
+  OBS_PROMPT_FIELD_TAIL_RATIO,
+  stripImagePayloadsFromField,
+} from '../../sdk/prompts.js';
+import { retainTextHeadTail } from '../../shared/text-truncation.js';
 import { CHARS_PER_TOKEN_ESTIMATE } from '../context/types.js';
 import { logger } from '../../utils/logger.js';
 import { condenseInputMaxTokens, estimateCondenseTokens } from './context-window.js';
@@ -106,12 +117,38 @@ signal: file paths, identifiers, commands, counts, error text, status codes, and
 any concrete values a later reader would need. Drop repetition, boilerplate and
 filler. Keep the original ordering.
 
-Reply with the condensed payload only — no preamble, no commentary, no code
-fences.
+Reply with a single <condensed_payload>...</condensed_payload> block containing
+only the condensed payload. Put nothing before or after the block: no preamble,
+no commentary, no code fences.
 
 <payload>
 ${text}
 </payload>`;
+}
+
+const CONDENSED_PAYLOAD_OPEN = '<condensed_payload>';
+const CONDENSED_PAYLOAD_CLOSE = '</condensed_payload>';
+
+/**
+ * Keep only the payload inside the one tag the prompt asks for. Any text
+ * outside the tag (including a preamble or commentary) means the reply is not
+ * the contract we sent, so it is unusable rather than stored as the field.
+ */
+function parseCondensedPayload(reply: string): { body: string } | { reason: string } {
+  const open = reply.indexOf(CONDENSED_PAYLOAD_OPEN);
+  const close = reply.indexOf(CONDENSED_PAYLOAD_CLOSE);
+  if (open === -1 || close === -1 || close < open) return { reason: 'missing-payload-tag' };
+  if (reply.indexOf(CONDENSED_PAYLOAD_OPEN, open + CONDENSED_PAYLOAD_OPEN.length) !== -1
+      || reply.indexOf(CONDENSED_PAYLOAD_CLOSE, close + CONDENSED_PAYLOAD_CLOSE.length) !== -1) {
+    return { reason: 'ambiguous-payload-tag' };
+  }
+  if (reply.slice(0, open).trim() !== ''
+      || reply.slice(close + CONDENSED_PAYLOAD_CLOSE.length).trim() !== '') {
+    return { reason: 'text-outside-payload-tag' };
+  }
+  const body = reply.slice(open + CONDENSED_PAYLOAD_OPEN.length, close).trim();
+  if (!body) return { reason: 'empty-payload' };
+  return { body };
 }
 
 async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T | null> {
@@ -145,9 +182,23 @@ export async function optimizeField(
   timeoutMs: number | (() => number) = FIELD_OPTIMIZE_TIMEOUT_MS,
   contextWindowTokens?: number,
   maxOutputTokens?: number | (() => number | undefined),
+  condenseEnabled: boolean | (() => boolean) = true,
 ): Promise<unknown> {
   const raw = JSON.stringify(value, null, 2) ?? '';
   if (raw.length <= maxChars) {
+    return value;
+  }
+
+  // CLAUDE_MEM_FIELD_CONDENSE_ENABLED=false: no model call at all, so the
+  // prompt builder's head/tail elision cuts the field instead (#6503). Read
+  // lazily, like the deadline, so a turn where everything fits never loads it.
+  if (!(typeof condenseEnabled === 'function' ? condenseEnabled() : condenseEnabled)) {
+    logger.debug('SDK', 'Oversized field condensing is switched off; falling back to truncation', {
+      sessionId: context.sessionDbId,
+      field: context.field,
+      toolName: context.toolName,
+      originalChars: raw.length,
+    });
     return value;
   }
 
@@ -186,30 +237,115 @@ export async function optimizeField(
 
   // A reply cut at max_tokens is a fragment however well it fits: accepting it
   // would store half a summary marked as the whole field.
-  const trimmed = condensed?.text.trim();
-  if (!trimmed || condensed?.truncated || trimmed.length > maxChars) {
+  const reply = condensed?.text.trim();
+  if (!reply || condensed?.truncated) {
     logger.warn('SDK', 'Oversized field compression unusable; falling back to truncation', {
       sessionId: context.sessionDbId,
       field: context.field,
       toolName: context.toolName,
       originalChars: raw.length,
-      returnedChars: trimmed?.length ?? 0,
-      reason: !trimmed ? 'empty-or-timeout' : condensed?.truncated ? 'cut-at-max-tokens' : 'still-over-budget',
+      returnedChars: reply?.length ?? 0,
+      reason: condensed?.truncated ? 'cut-at-max-tokens' : 'empty-or-timeout',
     });
     return value;
   }
+  const parsed = parseCondensedPayload(reply);
+  if ('reason' in parsed) {
+    logger.warn('SDK', 'Oversized field compression unusable; falling back to truncation', {
+      sessionId: context.sessionDbId,
+      field: context.field,
+      toolName: context.toolName,
+      originalChars: raw.length,
+      returnedChars: reply.length,
+      reason: parsed.reason,
+    });
+    return value;
+  }
+  const trimmed = parsed.body;
+  // Marked as condensed, not elided: the observer should treat this as a
+  // faithful summary of the whole field rather than a fragment with a gap.
+  // The prompt builder measures the JSON-encoded value (quotes, escaped
+  // newlines and attribute quotes), so the fit is checked in that form.
+  const whole = wrapCondensed(raw.length, trimmed);
+  if (encodedLength(whole) <= maxChars) {
+    logger.info('SDK', 'Condensed an oversized observation field to fit', {
+      sessionId: context.sessionDbId,
+      field: context.field,
+      toolName: context.toolName,
+      originalChars: raw.length,
+      condensedChars: trimmed.length,
+    });
+    return whole;
+  }
 
-  logger.info('SDK', 'Condensed an oversized observation field to fit', {
+  // Still over budget: the reply shortened the field (median ~77% in the
+  // wild) but missed the target. Its tokens are already spent and it carries
+  // more of the field than a raw truncation would, so keep its head and tail
+  // and mark the cut, instead of throwing it away (#5450).
+  const clamped = clampCondensed(raw.length, trimmed, maxChars);
+  if (clamped === null) {
+    logger.warn('SDK', 'Oversized field compression over budget and the cap cannot hold its marks; falling back to truncation', {
+      sessionId: context.sessionDbId,
+      field: context.field,
+      toolName: context.toolName,
+      originalChars: raw.length,
+      returnedChars: trimmed.length,
+      budgetChars: maxChars,
+    });
+    return value;
+  }
+  logger.warn('SDK', 'Oversized field compression still over budget; kept the head and tail of the condensed text', {
     sessionId: context.sessionDbId,
     field: context.field,
     toolName: context.toolName,
     originalChars: raw.length,
-    condensedChars: trimmed.length,
+    returnedChars: trimmed.length,
+    budgetChars: maxChars,
   });
+  return clamped;
+}
 
-  // Marked as condensed, not elided: the observer should treat this as a
-  // faithful summary of the whole field rather than a fragment with a gap.
-  return `<condensed original_size_chars="${raw.length}" reason="oversize">\n${trimmed}\n</condensed>`;
+/** The size truncateObservationField measures: the value as JSON. */
+function encodedLength(text: string): number {
+  return JSON.stringify(text).length;
+}
+
+function wrapCondensed(originalChars: number, body: string): string {
+  return `<condensed original_size_chars="${originalChars}" reason="oversize">\n${body}\n</condensed>`;
+}
+
+/**
+ * The head and tail of an over-budget condensed reply, with the cut marked,
+ * at the longest kept length whose encoded result fits `maxChars`; null when
+ * not even one kept character fits beside the wrapper and marker.
+ */
+function clampCondensed(originalChars: number, text: string, maxChars: number): string | null {
+  const build = (keep: number): string => {
+    const { head, tail } = retainTextHeadTail(
+      text,
+      Math.floor(keep * OBS_PROMPT_FIELD_HEAD_RATIO / (OBS_PROMPT_FIELD_HEAD_RATIO + OBS_PROMPT_FIELD_TAIL_RATIO)),
+      Math.floor(keep * OBS_PROMPT_FIELD_TAIL_RATIO / (OBS_PROMPT_FIELD_HEAD_RATIO + OBS_PROMPT_FIELD_TAIL_RATIO)),
+    );
+    const elided = text.length - head.length - tail.length;
+    return wrapCondensed(originalChars,
+      `${head}\n... <elided chars="${elided}" reason="condense-over-budget" /> ...\n${tail}`);
+  };
+  // Binary search for the longest kept excerpt whose encoded form fits:
+  // log2(maxChars) passes, since escapes make the encoded size non-linear.
+  let best: string | null = null;
+  let low = 1;
+  let high = Math.min(text.length - 1, maxChars);
+  while (low <= high) {
+    const keep = Math.floor((low + high) / 2);
+    const candidate = build(keep);
+    if (encodedLength(candidate) <= maxChars) {
+      best = candidate;
+      low = keep + 1;
+    } else {
+      high = keep - 1;
+    }
+  }
+  return best;
 }
 
 /**
@@ -225,7 +361,10 @@ function compactEditOutput(fields: { toolInput: unknown; toolOutput: unknown }, 
         || typeof input.old_string !== 'string' || !input.old_string || typeof input.new_string !== 'string'
         || output.filePath !== input.file_path || output.oldString !== input.old_string || output.newString !== input.new_string
         || (output.originalFile !== null && typeof output.originalFile !== 'string')
-        || Object.keys(output).some(k => !['filePath', 'oldString', 'newString', 'originalFile', 'structuredPatch', 'userModified', 'replaceAll'].includes(k))
+        // Unknown scalar flags (Claude Code's contentNotInModelContext, staleRecovered) cannot carry source and stay
+        // in the view as-is; an unknown string, array or object still keeps the normal path (#5023).
+        || Object.entries(output).some(([k, v]) => !['filePath', 'oldString', 'newString', 'originalFile', 'structuredPatch', 'userModified', 'replaceAll'].includes(k)
+          && v !== null && typeof v !== 'boolean' && typeof v !== 'number')
         || (input.replace_all !== undefined && typeof input.replace_all !== 'boolean')
         || (output.replaceAll !== undefined && output.replaceAll !== (input.replace_all ?? false))
         || !Array.isArray(output.structuredPatch) || !output.structuredPatch.length) return fields.toolOutput;
@@ -248,7 +387,9 @@ function compactEditOutput(fields: { toolInput: unknown; toolOutput: unknown }, 
       originalFile: output.originalFile === null ? null : `[omitted ${output.originalFile.length} source characters]`,
       structuredPatch: output.structuredPatch.map(({ lines, ...h }: any) => ({ ...h, omitted_lines: lines.length })),
       observer_note: 'Redundant full-source and patch lines omitted; exact native oldString/newString and hunk locations retained. Raw tool payload unchanged.' };
-    return JSON.stringify(view, null, 2).length <= maxChars ? view : fields.toolOutput;
+    // A view still over budget (large oldString/newString) goes on to optimizeField, which condenses or
+    // truncates it; that is cheaper than sending the raw payload with the whole file along (#5023).
+    return view;
   } catch {
     return fields.toolOutput; // Unknown/non-JSON shapes retain the existing bounded model/fallback path.
   }
@@ -262,6 +403,7 @@ export async function optimizeObservationFields(
   timeoutMs: number | (() => number) = FIELD_OPTIMIZE_TIMEOUT_MS,
   contextWindowTokens?: number,
   maxOutputTokens?: number | (() => number | undefined),
+  condenseEnabled: boolean | (() => boolean) = true,
 ): Promise<{ toolInput: unknown; toolOutput: unknown }> {
   // Inlined image payloads come out before anything measures or compresses the
   // field. `buildObservationPrompt` strips too, but it runs after this: a
@@ -275,11 +417,16 @@ export async function optimizeObservationFields(
     toolOutput: stripImagePayloadsFromField(fields.toolOutput),
   };
 
+  // Concurrent, deliberately: the session abort must cancel both live
+  // compression requests at once, and each compression rides its own
+  // standalone SDK child that does not replace its sibling (see
+  // ClaudeProvider's spawn factory wiring).
   const [toolInput, toolOutput] = await Promise.all([
     optimizeField(stripped.toolInput, compress, { ...context, field: 'parameters' }, maxChars, timeoutMs,
-      contextWindowTokens, maxOutputTokens),
+      contextWindowTokens, maxOutputTokens, condenseEnabled),
     optimizeField(context.toolName === 'Edit' ? compactEditOutput(stripped, maxChars) : stripped.toolOutput,
-      compress, { ...context, field: 'outcome' }, maxChars, timeoutMs, contextWindowTokens, maxOutputTokens),
+      compress, { ...context, field: 'outcome' }, maxChars, timeoutMs, contextWindowTokens, maxOutputTokens,
+      condenseEnabled),
   ]);
   return { toolInput, toolOutput };
 }

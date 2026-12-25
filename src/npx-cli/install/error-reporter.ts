@@ -9,11 +9,9 @@
  *
  * Warnings are NEVER printed live (a clack spinner would clobber them); they are
  * collected on the summary and flushed by `flushSummary` after the spinners.
- *
- * See plans/04-installer-transparency.md (Phase 3).
  */
 
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import {
   classifyError,
@@ -22,19 +20,33 @@ import {
 } from './error-taxonomy.js';
 import { resolveDataDir } from '../../shared/paths.js';
 
+const INSTALL_FAILURE_PHASES = [
+  'setup-runtime', 'dependency-install', 'marketplace-deps', 'ide-install',
+  'post-ide', 'pre-overwrite', 'non-interactive-validation',
+] as const;
+type InstallFailurePhase = typeof INSTALL_FAILURE_PHASES[number];
+
+/** An explicit allowlist for the existing telemetry phase property. */
+export function installFailurePhase(phase: string): InstallFailurePhase | undefined {
+  return INSTALL_FAILURE_PHASES.find(value => value === phase);
+}
+
 export class InstallAbortError extends Error {
   readonly category: ErrorCategory;
   readonly remediation: string;
+  readonly phase: InstallFailurePhase | undefined;
 
   constructor(message: string, options: {
     category: ErrorCategory;
     remediation: string;
     cause: unknown;
+    phase?: InstallFailurePhase;
   }) {
     super(message, { cause: options.cause });
     this.name = 'InstallAbortError';
     this.category = options.category;
     this.remediation = options.remediation;
+    this.phase = options.phase;
   }
 }
 
@@ -102,6 +114,25 @@ function writeLastInstallError(
 }
 
 /**
+ * Remove the record of an earlier aborted run. Called when an install or repair
+ * finishes: the record describes an abort, and nothing else ever removed it, so
+ * doctor kept showing that old error and its advice after later runs succeeded
+ * (#4858: a 14.0.1 network error still shown by 15.0.1). The run has already
+ * succeeded when this is called, so a record that cannot be removed (EACCES,
+ * EPERM) is reported as a warning, never turned into a failed command.
+ */
+export function clearLastInstallError(dataDir: string = resolveDataDir()): void {
+  const recordPath = join(dataDir, 'last-install-error.json');
+  try {
+    rmSync(recordPath, { force: true });
+  } catch (error: unknown) {
+    console.warn(
+      `Could not remove ${recordPath} (${causeMessage(error)}); \`claude-mem doctor\` may still show an earlier install error. Delete the file to clear it.`,
+    );
+  }
+}
+
+/**
  * The single decision point. ABORT throws InstallAbortError (the top-level
  * handler prints + exits 1). Every other severity records to the summary and
  * returns.
@@ -122,7 +153,7 @@ export function installerError(
       writeLastInstallError(category, ctx, remediation, dataDir);
       throw new InstallAbortError(
         `${ctx.component} failed during ${ctx.phase}: ${causeMessage(ctx.cause)}`,
-        { category, remediation, cause: ctx.cause },
+        { category, remediation, cause: ctx.cause, phase: installFailurePhase(ctx.phase) },
       );
     }
     case ErrorSeverity.FAIL_LOUD_PER_IDE: {

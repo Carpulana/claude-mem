@@ -11,12 +11,14 @@
  * application logger. The logger writes through its own code path; if it ever
  * routed through the audit recorder we would risk infinite recursion. Mirrors
  * the best-effort appendFileSync pattern in src/utils/logger.ts (try/catch,
- * never throw, fall back to stderr).
+ * never throw, fall back to stderr). The redaction it imports may warn through
+ * the logger, but nothing there records an audit entry, so it cannot recurse.
  */
 
 import { appendFileSync, statSync, renameSync, existsSync } from 'fs';
 import { join } from 'path';
 import { DATA_DIR } from '../shared/paths.js';
+import { redactJsonStrings } from './redaction.js';
 
 const AUDIT_LOG_PATH = join(DATA_DIR, 'observer-audit.log');
 const ROTATE_AT_BYTES = 50 * 1024 * 1024; // 50MB
@@ -24,7 +26,8 @@ const KEEP_GENERATIONS = 3;
 const MAX_INPUT_BYTES = 4096;
 
 export interface ObserverToolAttempt {
-  source: 'Observer' | 'KnowledgeAgent';
+  /** The locked-down SDK call site: the observer, a corpus, a top-of-mind question, or a My Work summary. */
+  source: 'Observer' | 'KnowledgeAgent' | 'TopOfMind' | 'MyWork';
   sessionDbId?: number;
   contentSessionId?: string;
   project?: string;
@@ -55,12 +58,30 @@ function rotateIfNeeded(): void {
   }
 }
 
-function truncateInput(input: unknown, maxBytes = MAX_INPUT_BYTES): string {
+/**
+ * Cut `s` to at most `maxBytes` UTF-8 bytes, on a code point boundary.
+ *
+ * The cap is a byte budget (it bounds how fast the log rotates away its own
+ * history), so it cannot be measured in UTF-16 code units: 4096 CJK characters
+ * are 12 KB, and a `.length` check waved that through. A plain
+ * `Buffer.subarray` cut is not enough either — it can end inside a multi-byte
+ * sequence, and a code-unit cut can end between the two halves of an emoji,
+ * leaving a lone surrogate in the audit trail.
+ */
+export function truncateObserverAuditInput(input: unknown, maxBytes = MAX_INPUT_BYTES): string {
   try {
     const s = typeof input === 'string' ? input : JSON.stringify(input);
     if (s === undefined) return '[UNSERIALIZABLE]';
-    if (s.length <= maxBytes) return s;
-    return s.slice(0, maxBytes) + '…[TRUNCATED]';
+    if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+    let bytes = 0;
+    let end = 0;
+    for (const codePoint of s) {
+      const size = Buffer.byteLength(codePoint, 'utf8');
+      if (bytes + size > maxBytes) break;
+      bytes += size;
+      end += codePoint.length;
+    }
+    return s.slice(0, end) + '…[TRUNCATED]';
   } catch {
     // [ANTI-PATTERN IGNORED]: JSON.stringify of arbitrary tool input is expected
     // to fail on circular/unserializable values; the '[UNSERIALIZABLE]' placeholder
@@ -72,6 +93,13 @@ function truncateInput(input: unknown, maxBytes = MAX_INPUT_BYTES): string {
 
 function writeAuditEntry(attempt: ObserverToolAttempt): void {
   rotateIfNeeded();
+  // Redact secrets from tool input before logging, so an OpenAI key, bearer
+  // token, or other credential never lands in plaintext in observer-audit.log.
+  // Redaction is opt-in via CLAUDE_MEM_REDACT_ENABLED, matching the rest of the
+  // redaction system; when off, input is logged verbatim as before.
+  const safeInput = attempt.tool_input === undefined
+    ? undefined
+    : redactJsonStrings(attempt.tool_input);
   const entry = {
     ts: new Date().toISOString(),
     source: attempt.source,
@@ -79,7 +107,7 @@ function writeAuditEntry(attempt: ObserverToolAttempt): void {
     contentSessionId: attempt.contentSessionId ?? null,
     project: attempt.project ?? null,
     tool_name: attempt.tool_name,
-    tool_input: truncateInput(attempt.tool_input),
+    tool_input: truncateObserverAuditInput(safeInput),
     result: attempt.result,
     error_message: attempt.error_message ?? null,
   };

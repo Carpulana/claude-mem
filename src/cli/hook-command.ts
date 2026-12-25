@@ -1,3 +1,14 @@
+/**
+ * Entry point for every agent hook: `claude-mem hook <agent> <event>`.
+ *
+ * The agent's adapter (src/cli/adapters/) turns its event payload into one
+ * shared shape, the event's handler (src/cli/handlers/) talks to the worker,
+ * and the result goes back in the form that agent expects. A hook must never
+ * stall or break the agent's session, so every failure path exits gracefully.
+ */
+import { appendWrappedAnnouncement } from './wrapped-announcement.js';
+import { scheduleCloudSyncPanel } from './cloud-sync-panel.js';
+import { CODEX_POST_TOOL_USE_BUDGET_MS, withinHookDeadline } from './hook-deadline.js';
 import { readJsonFromStdin } from './stdin-reader.js';
 import { getPlatformAdapter } from './adapters/index.js';
 import { AdapterRejectedInput } from './adapters/errors.js';
@@ -7,6 +18,7 @@ import { HOOK_EXIT_CODES, isToolHookDisabledByEnv } from '../shared/hook-constan
 import {
   installHookStderrBuffer,
   emitModelContext,
+  waitForModelContext,
   emitDiagnostic,
   exitGraceful,
   resetHookIoState,
@@ -23,6 +35,11 @@ import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
 import { settleHookSpoolNudges } from './spool-hook-event.js';
 import { canonicalIntegrationId } from '../shared/integration-id.js';
 import { logger } from '../utils/logger.js';
+import { loadFromFileOnce } from '../shared/hook-settings.js';
+import { isObserverCaptureEnabled } from '../shared/observer-capture.js';
+import { isPluginDisabledInCodexConfig } from '../shared/plugin-state.js';
+import { GROK_BUILD_PLATFORM_SOURCE } from '../shared/platform-source.js';
+import { healSessionLauncher } from './heal-session-launcher.js';
 
 export interface HookCommandOptions {
   skipExit?: boolean;
@@ -58,43 +75,97 @@ export function isNonBlockingHookInputError(error: unknown): boolean {
     (lower.includes('missing') || lower.includes('does not exist'));
 }
 
+/**
+ * The host the handlers record. Grok Build loads the Claude Code plugin, so its
+ * hooks arrive as `hook claude-code <event>` and keep the claude-code adapter,
+ * which reads Grok's camelCase payload. Grok sets GROK_HOOK_EVENT in every hook's
+ * environment, which tells its sessions apart from Claude Code's (#6419).
+ */
+export function hookHostPlatform(platform: string, environment: NodeJS.ProcessEnv = process.env): string {
+  if (platform === 'claude-code') {
+    if (environment.GROK_HOOK_EVENT) return GROK_BUILD_PLATFORM_SOURCE;
+    // Cursor can run a Claude-format marketplace plugin. The plugin root and
+    // version supplied by the host distinguish it from Claude in an IDE shell.
+    if (environment.CURSOR_VERSION && environment.CURSOR_PLUGIN_ROOT) return 'cursor';
+  }
+  return platform;
+}
+
 async function executeHookPipeline(
   adapter: ReturnType<typeof getPlatformAdapter>,
   handler: ReturnType<typeof getEventHandler>,
   platform: string,
-  options: HookCommandOptions
+  event: string,
+  options: HookCommandOptions,
+  hookDeadlineAt?: number,
 ): Promise<number> {
-  const rawInput = await readJsonFromStdin({ safetyTimeoutMs: options.stdinSafetyTimeoutMs });
-  const input = adapter.normalizeInput(rawInput);
-  input.platform = platform;
-  const result = await handler.execute(input);
-
-  // MODEL_CONTEXT: the only stdout JSON emit, via the platform adapter.
-  emitModelContext(adapter, result);
+  const safetyTimeoutMs = hookDeadlineAt === undefined ? options.stdinSafetyTimeoutMs
+    : Math.max(1, Math.min(options.stdinSafetyTimeoutMs ?? Infinity, hookDeadlineAt - Date.now()));
+  const rawInput = await readJsonFromStdin({ safetyTimeoutMs });
+  const input = adapter.normalizeInput(rawInput, event);
+  input.platform = hookHostPlatform(platform);
+  if (hookDeadlineAt !== undefined) input.hookDeadlineAt = hookDeadlineAt;
+  let finishTimeline: ((delivered: boolean) => void) | undefined;
+  if (platform === 'codex') input.onTimelineClaim = finish => { finishTimeline = finish; };
+  let delivered = false;
+  let result: HookResult;
+  try {
+    result = await handler.execute(input);
+    await appendWrappedAnnouncement(input, event, result);
+    scheduleCloudSyncPanel(input, event);
+    // MODEL_CONTEXT: the only stdout JSON emit, via the platform adapter.
+    emitModelContext(adapter, result, { event, deadlineAt: hookDeadlineAt });
+    delivered = await waitForModelContext();
+  } finally {
+    finishTimeline?.(delivered);
+  }
   const exitCode = result.exitCode ?? HOOK_EXIT_CODES.SUCCESS;
-  // A write hook spooled its event and started a nudge to the worker; let it
-  // land (≤ 250 ms) so the drain starts now — process.exit would kill it.
-  await settleHookSpoolNudges();
+  // The live handoff started during dispatch. Settlement gets only the time
+  // left after dispatch, timeline retrieval and stdout, even on a slow worker.
+  await withinHookDeadline(hookDeadlineAt, settleHookSpoolNudges);
   await exitGraceful(options);
   return exitCode;
 }
 
 export async function hookCommand(rawPlatform: string, event: string, options: HookCommandOptions = {}): Promise<number> {
   const platform = canonicalIntegrationId(rawPlatform);
+  const hookDeadlineAt = platform === 'codex' && event === 'observation'
+    ? Date.now() + CODEX_POST_TOOL_USE_BUDGET_MS : undefined;
   resetHookIoState();
   resetWorkerUnreachableState();
   // Register the hook event for the threshold-gated hook_failed telemetry
   // (closed enum enforced inside; non-enum events just omit hook_type).
   setActiveHookType(event);
 
+  // Install before loading settings: creation/migration/read warnings from the
+  // loader must follow the same quiet-on-success discipline as handler output.
+  const stderrBuffer = installHookStderrBuffer();
+
   // #3106: env opt-out for the high-frequency tool hooks. Checked before stdin
   // and handler work, and still emits the no-op envelope so the host gets
   // valid JSON.
-  if (isToolHookDisabledByEnv(event)) {
-    const adapter = getPlatformAdapter(platform);
-    emitModelContext(adapter, buildNoOpResult(event));
-    await exitGraceful(options);
-    return HOOK_EXIT_CODES.SUCCESS;
+  let hookDisabled: boolean;
+  try {
+    hookDisabled = isToolHookDisabledByEnv(event)
+      // Codex runs these hooks from the user's hooks.json even with the plugin
+      // switched off, so the plugin toggle is honoured here.
+      || (platform === 'codex' && isPluginDisabledInCodexConfig())
+      // Codex still needs the pipeline with capture off: its PostToolUse is how a
+      // compacted thread gets its memory timeline back. The handler skips the write.
+      || (event === 'observation' && platform !== 'codex' && !isObserverCaptureEnabled(loadFromFileOnce()));
+  } catch (error) {
+    stderrBuffer.restore();
+    throw error;
+  }
+  if (hookDisabled) {
+    try {
+      const adapter = getPlatformAdapter(platform);
+      emitModelContext(adapter, buildNoOpResult(event), { event, deadlineAt: hookDeadlineAt });
+      await exitGraceful(options);
+      return HOOK_EXIT_CODES.SUCCESS;
+    } finally {
+      stderrBuffer.restore();
+    }
   }
 
   // Hook IO Discipline (issue #2292):
@@ -104,26 +175,28 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
   //
   // To bypass the buffer for a specific write, use emitDiagnostic from
   // src/shared/hook-io.ts. Direct process.stderr.write calls are buffered.
-  const stderrBuffer = installHookStderrBuffer();
-
   const adapter = getPlatformAdapter(platform);
   const handler = getEventHandler(event);
 
+  // Codex, T3 Code and other hosts have no Claude SessionStart
+  // ensure-launcher hook. Refresh a stale launcher here, fail-open.
+  healSessionLauncher(platform, event);
+
   try {
-    return await executeHookPipeline(adapter, handler, platform, options);
+    return await executeHookPipeline(adapter, handler, platform, event, options, hookDeadlineAt);
   } catch (error) {
     // A closed or failed stdout pipe cannot accept a replacement envelope.
     // Preserve the delivery failure instead of reporting success or double-emitting.
     if (error instanceof HookStdoutError) throw error;
     if (error instanceof AdapterRejectedInput) {
       logger.warn('HOOK', `Adapter rejected input (${error.reason}), skipping hook`);
-      emitModelContext(adapter, buildNoOpResult(event));
+      emitModelContext(adapter, buildNoOpResult(event), { event, deadlineAt: hookDeadlineAt });
       await exitGraceful(options);
       return HOOK_EXIT_CODES.SUCCESS;
     }
     if (isNonBlockingHookInputError(error)) {
       logger.warn('HOOK', `Hook input unavailable, skipping hook: ${error instanceof Error ? error.message : error}`);
-      emitModelContext(adapter, buildNoOpResult(event));
+      emitModelContext(adapter, buildNoOpResult(event), { event, deadlineAt: hookDeadlineAt });
       await exitGraceful(options);
       return HOOK_EXIT_CODES.SUCCESS;
     }
@@ -134,7 +207,7 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
       // recordWorkerUnreachable) never exits; when the count JUST reaches the
       // threshold it sends the hook_failed telemetry and writes a diagnostic.
       // Awaited: exitGraceful below would kill a pending POST mid-flight.
-      await recordWorkerUnreachable();
+      await withinHookDeadline(hookDeadlineAt, recordWorkerUnreachable);
       await exitGraceful(options);
       return HOOK_EXIT_CODES.SUCCESS;
     }
@@ -153,14 +226,14 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
     // stays continuous, even though the hook no longer blocks.
     {
       const hookType = getActiveHookType();
-      await captureCliEvent('hook_failed', {
+      await withinHookDeadline(hookDeadlineAt, () => captureCliEvent('hook_failed', {
         ...(hookType !== null ? { hook_type: hookType } : {}),
         error_mode: 'blocking_error',
         threshold_tripped: false,
-      });
+      }));
     }
     emitDiagnostic(`claude-mem: hook error, continuing without memory: ${errorMessage}\n`);
-    emitModelContext(adapter, buildNoOpResult(event));
+    emitModelContext(adapter, buildNoOpResult(event), { event, deadlineAt: hookDeadlineAt });
     await exitGraceful(options);
     return HOOK_EXIT_CODES.SUCCESS;
   } finally {

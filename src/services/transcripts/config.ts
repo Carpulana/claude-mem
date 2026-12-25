@@ -1,6 +1,6 @@
 import { existsSync, writeFileSync, mkdirSync } from 'fs';
 import { homedir } from 'os';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { readJsonFileWithBom } from '../../shared/atomic-json.js';
 import { expandTilde, paths } from '../../shared/paths.js';
 import type { EventAction, TranscriptSchema, TranscriptWatchConfig } from './types.js';
@@ -22,8 +22,9 @@ export function isNativeHookBackedCodexWatch(watch: { name?: string; path?: stri
   if (!nameOrSchemaIsCodex || !watch.path) return false;
 
   const normalizedPath = expandHomePath(watch.path).replace(/\\/g, '/');
-  const codexSessionsRoot = join(homedir(), '.codex', 'sessions').replace(/\\/g, '/');
-  return normalizedPath === `${codexSessionsRoot}/**/*.jsonl`;
+  const codexHomes = [join(homedir(), '.codex')];
+  if (process.env.CODEX_HOME) codexHomes.push(resolve(process.env.CODEX_HOME));
+  return codexHomes.some(home => normalizedPath === `${join(home, 'sessions').replace(/\\/g, '/')}/**/*.jsonl`);
 }
 
 export function shouldSuppressNativeCodexAgentsContext(watch: {
@@ -154,6 +155,13 @@ function checkMatchRule(value: unknown, location: string): void {
   check(isJsonObject(value), location, 'must be an object');
   for (const key of ['path', 'regex', 'contains', 'not_contains', 'starts_with', 'not_starts_with']) {
     checkOptionalString(value[key], `${location}.${key}`);
+  }
+  if (typeof value.regex === 'string') {
+    try {
+      new RegExp(value.regex);
+    } catch {
+      check(false, `${location}.regex`, 'must be a valid regular expression');
+    }
   }
   checkOptionalBoolean(value.exists, `${location}.exists`);
   for (const key of ['in', 'not_in']) {

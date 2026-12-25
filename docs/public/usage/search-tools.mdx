@@ -1,11 +1,11 @@
 ---
-title: "Memory Search"
+title: "Smart Memory Search"
 description: "Search your project history with MCP tools"
 ---
 
-# Memory Search with MCP Tools
+# Smart Search (Default)
 
-Claude-mem provides persistent memory across sessions through **4 MCP tools** that follow a token-efficient **3-layer workflow pattern**.
+Use Smart search by default: the original `mem-search` skill follows a token-efficient **three-step workflow**. The agent reviews results at each step before deciding what to read next. There are no auto or guided modes.
 
 ## Overview
 
@@ -15,7 +15,7 @@ Instead of fetching all historical data upfront (expensive), claude-mem uses a p
 2. **Timeline** → Get context around interesting results
 3. **Get Observations** → Fetch full details ONLY for filtered IDs
 
-This achieves **~10x token savings** compared to traditional RAG approaches.
+This reads ~50-100-token index rows and fetches ~500-1,000-token records only for the selected IDs. An index row is about a tenth of a full record: filtering decides how many records you fetch, not their size, and the total also includes the timeline and the selected details. It is a size ratio, not a measured recall or end-to-end saving ([#4138](https://github.com/thedotmack/claude-mem/issues/4138)).
 
 ## The 3-Layer Workflow
 
@@ -74,6 +74,22 @@ get_observations(ids=[123, 456, 789])
 - Fetch details: 1,500 tokens (3 observations)
 - **Total: 3,000 tokens, 100% relevant**
 
+## Dumb Search (Optional)
+
+**Doesn’t reason about the results. Fast, but shallow. Use Smart for reliable recall.**
+
+```
+dumb_search(query="authentication token expiry", project="my-project")
+```
+
+Dumb search is a one-call lookup that chooses records by matching words in titles.
+For example, a search for `用户 登录` counts both terms in `修复用户登录失败`
+even though the title has no spaces. A title such as `用户` matches only one.
+Different Unicode spellings of the same accented word match each other. Titles
+are displayed as saved, and different accents remain distinct.
+It can miss relevant records and does not reconcile conflicting evidence.
+Use Smart search for the full three-step review.
+
 ## Available Tools
 
 ### `important_workflow` - Workflow Documentation
@@ -93,9 +109,11 @@ Search your memory and get a compact index with IDs.
 - `type` - Record category: `observations`, `sessions` or `prompts` (default: all). Any other value is treated as an observation type, like `obs_type`
 - `obs_type` - Filter observations by type (bugfix, feature, decision, discovery, refactor, change); comma-separated for several
 - `project` - Filter by project name
-- `dateStart` - Filter by start date (YYYY-MM-DD)
-- `dateEnd` - Filter by end date (YYYY-MM-DD)
+- `dateStart` - Include results from the start of this day (YYYY-MM-DD)
+- `dateEnd` - Include results through the end of this day (YYYY-MM-DD)
 - `orderBy` - Sort order (date_desc, date_asc, relevance)
+
+On a direct loopback connection, dates use the worker's local calendar, matching the viewer in the same time zone. Remote and forwarded requests use UTC days. For exact instants, pass ISO timestamps with an offset or `Z`, or epoch milliseconds.
 
 **Returns:** Compact index table with IDs, titles, dates, types
 
@@ -114,6 +132,15 @@ Get a chronological view of observations around a specific point or query.
 - `depth_before` - Number of observations before anchor (default: 3)
 - `depth_after` - Number of observations after anchor (default: 3)
 - `project` - Filter by project name
+- `projects` - Explicit project scope (array or comma-separated names, worker runtime)
+
+In the worker runtime, when no project scope is supplied, an observation or
+session-summary anchor limits the surrounding observations, summaries, and prompts
+to the anchor's project, including its merged aliases. Query mode uses the project
+of the matched observation. An explicit scope takes precedence, including a
+checkout scope supplied by the MCP server; pass `projects` to request context
+across specific projects. A timestamp-only anchor cannot identify a project, so
+it remains unscoped unless you supply one.
 
 **Returns:** Chronological list showing what happened before/during/after
 
@@ -171,8 +198,11 @@ Step 3: get_observations(ids=[312, 489])
 Step 1: search(query="authentication", type="decision", limit=5)
   → Find decision observations
 
-Step 2: get_observations(ids=[<relevant_ids>])
-  → Get full decision rationale, trade-offs, facts
+Step 2: timeline(anchor=<relevant_id>, depth_before=3, depth_after=3)
+  → Review what led to and followed the decision
+
+Step 3: get_observations(ids=[<selected_ids>])
+  → Read the selected decision rationale, trade-offs, and facts
 ```
 
 ### Code Archaeology
@@ -213,8 +243,11 @@ Step 3: get_observations(ids=[<key_milestones>])
 Step 1: search(type="refactor", limit=10, orderBy="date_desc")
   → Recent refactoring work
 
-Step 2: get_observations(ids=[<interesting_ids>])
-  → Study the patterns and approaches used
+Step 2: timeline(anchor=<interesting_id>, depth_before=3, depth_after=3)
+  → Review the surrounding changes before selecting records
+
+Step 3: get_observations(ids=[<selected_ids>])
+  → Study the selected patterns and approaches
 ```
 
 ### Context Recovery
@@ -234,7 +267,7 @@ Step 3: get_observations(ids=[<critical_observations>])
 
 ## How the query is matched
 
-When the vector index (Chroma) is running, `search` first matches your query **by meaning**, so describe what you are looking for in plain words: `query="why the worker failed to start after the upgrade"`. Keyword matching fills any record category the semantic pass left empty, and answers on its own when the vector index is off or unavailable.
+When search by meaning is available, `search` combines semantic and keyword matches. Describe what you are looking for in plain words, for example `query="why the worker failed to start after the upgrade"`. Keyword matching works on its own when search by meaning is off or unavailable.
 
 Keyword matching of observations and session summaries reads the query as plain words. It has no operators:
 
@@ -261,7 +294,7 @@ The [hosted server runtime](/hosted-server) searches observations with PostgreSQ
 2. **Use small limits** - Start with 3-5 results, increase if needed
 3. **Filter before fetching** - Use type, date, project filters
 4. **Batch get_observations** - Always group multiple IDs in one call
-5. **Use timeline strategically** - Get context only when narrative matters
+5. **Inspect timeline before details** - Review the context around relevant results before choosing full records
 
 ### Token Cost Estimates
 
@@ -286,10 +319,14 @@ search(query="bug fix", limit=20)
 
 # Review IDs, identify 3 relevant observations
 
+# Inspect nearby context: ~300-600 tokens
+timeline(anchor=12, depth_before=1, depth_after=1)
+# Review the timeline and keep only the relevant IDs
+
 # Fetch only relevant: ~1,500-3,000 tokens
 get_observations(ids=[5, 12, 18])
 
-# Total: 2,500-4,000 tokens (vs 10,000-20,000)
+# Total: ~2,800-4,600 tokens (vs 10,000-20,000)
 ```
 
 ## Advanced Filtering
@@ -320,6 +357,8 @@ search(query="API", project="my-app", limit=15)
 ```
 
 ### Pagination
+
+With the default relevance order, `offset` skips rows in the combined index of observations, session summaries, and prompts. For example, if the first page shows 10 results across those categories, use `offset=10` for the next page.
 
 ```
 # First page
@@ -382,10 +421,13 @@ All observations include rich metadata:
 
 **Solution:**
 ```
-# Verify IDs exist
-search(query="<related-search>")
+# Verify IDs exist in the intended project
+search(query="<related-search>", project="correct-project-name")
 
-# Use correct project filter
+# Inspect context around an ID returned by that search
+timeline(anchor=<returned_id>, project="correct-project-name")
+
+# Read only the verified, relevant IDs
 get_observations(ids=[123, 456], project="correct-project-name")
 ```
 
@@ -401,9 +443,11 @@ get_observations(ids=[123, 456], project="correct-project-name")
 
 # Do this:
 search(query="<your-query>", limit=50)  # ~2,500-5,000 tokens
-# Review index, identify 5 relevant observations
+# Review the index and inspect context around a relevant result
+timeline(anchor=<relevant_id>, depth_before=2, depth_after=2)
+# Review context, then select the 5 observations needed
 get_observations(ids=[<5-most-relevant>])  # ~2,500-5,000 tokens
-# Total: 5,000-10,000 tokens (50-80% savings)
+# Add only the timeline context needed to select those details
 ```
 
 ### Search Performance
@@ -419,14 +463,14 @@ If searches seem slow:
 1. **Index First, Details Later** - Always start with search to survey options
 2. **Filter Before Fetching** - Use search parameters to narrow results
 3. **Batch ID Fetches** - Group multiple IDs in one get_observations call
-4. **Use Timeline for Context** - When narrative matters, timeline shows the story
+4. **Use Timeline Before Details** - Check surrounding events and later corrections before selecting full records
 5. **Specific Queries** - More specific = better relevance
 6. **Small Limits Initially** - Start with 3-5 results, expand if needed
 7. **Review Before Deep Dive** - Check index before fetching full details
 
 ## Technical Details
 
-**Architecture:** MCP tools are a thin wrapper over the local Worker HTTP API. The MCP server translates tool calls into HTTP requests to the worker service, which handles all business logic, database queries, and Chroma vector search.
+**Architecture:** MCP tools are a thin wrapper over the local Worker HTTP API. The MCP server translates tool calls into HTTP requests to the worker service, which handles all business logic, database queries, and local vector search.
 
 **MCP Server:** Located at `~/.claude/plugins/marketplaces/thedotmack/plugin/scripts/mcp-server.cjs`
 
@@ -434,7 +478,7 @@ If searches seem slow:
 
 **Database:** SQLite FTS5 full-text search on `~/.claude-mem/claude-mem.db`
 
-**Vector Search:** Chroma embeddings for semantic search (underlying implementation)
+**Vector Search:** Local embeddings stored in SQLite (underlying implementation)
 
 ## Next Steps
 
