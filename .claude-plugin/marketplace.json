@@ -19,6 +19,12 @@
       "version": "0.2.2",
       "source": "./cowork",
       "description": "CMEM Pro for the Claude app - hooks stream tool use to cmem.ai and inject observations into new sessions and agents"
+    },
+    {
+      "name": "kinder",
+      "version": "0.1.0",
+      "source": "./kinder",
+      "description": "Kreative Werkzeuge für Kinder: Trommelkiste, eine einfache Drum-Machine für den Browser"
     }
   ],
   "renames": {

@@ -1,0 +1,6 @@
+{
+  "name": "kinder",
+  "version": "0.1.0",
+  "description": "Kreative Werkzeuge für Kinder. Enthält die Trommelkiste, eine einfache Drum-Machine für den Browser.",
+  "author": { "name": "Carpulana" }
+}
