@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Trommelkiste</title>
+<meta name="claude:search" content="Kindgerechte Drum-Machine im Browser: ein Step-Sequencer mit 16 Schritten und sechs Trommelfiguren. Man tippt Felder an, drückt Start und hört den Beat; Tempo, Swing, Lautstärke, fertige Beats, Zufall und Rückgängig sind dabei. Himbeerroter Hintergrund, bunte Figuren mit Gesichtern. Auch: Beatmaker, Rhythmusgerät, Groovebox, Schlagzeug-Spielzeug.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e02f5c,#5c0f2b);--box:light-dark(#fff7ee,#2a0d1c);--ink:light-dark(#3a0f22,#ffeef3);--pad:light-dark(#f3dccd,#4a1c33);--pad2:light-dark(#e8c8b8,#5e2742);--sun:#ffd02e;--dark:#3a0f22}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:500 17px/1.4 "Baloo 2","Trebuchet MS",sans-serif;overflow-x:clip}
+button,input{font:inherit;color:inherit}
+button{border:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+:focus-visible{outline:4px solid var(--sun);outline-offset:2px;box-shadow:0 0 0 2px var(--dark)}
+main{max-width:1080px;margin:auto;padding:clamp(12px,3vw,36px) clamp(8px,3vw,32px)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+
+<style>
+header{display:flex;align-items:center;gap:14px 20px;flex-wrap:wrap;color:#fff;padding:0 6px 14px}
+h1{margin:0;font-weight:800;font-size:clamp(34px,7vw,52px);line-height:1.05;flex:1 1 220px}
+#play{display:flex;align-items:center;gap:12px;min-height:64px;padding:6px 28px 4px 22px;border-radius:32px;background:var(--sun);color:var(--dark);font-weight:800;font-size:25px;box-shadow:0 6px 0 #b98a00}
+#play:active{transform:translateY(4px);box-shadow:0 2px 0 #b98a00}
+#play svg{width:28px;height:28px;fill:currentColor}
+</style>
+<header>
+  <h1>Trommelkiste</h1>
+  <button id="play" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="icon" d="M5 3l16 9-16 9z"/></svg><span id="playText">Start</span></button>
+</header>
+
+<style>
+#box{background:var(--box);border-radius:28px;padding:clamp(10px,2vw,24px);box-shadow:0 10px 0 rgb(58 15 34/.35)}
+#parts{display:none;gap:8px;margin:0 0 10px}
+#parts button{flex:1;min-height:44px;border-radius:22px;background:var(--pad);font-weight:700}
+#parts [aria-pressed=true]{background:var(--dark);color:#fff}
+#parts .now{box-shadow:inset 0 0 0 4px var(--sun)}
+.row{display:grid;grid-template-columns:150px repeat(16,minmax(0,1fr));gap:5px;margin-bottom:6px}
+.fig{display:flex;align-items:center;gap:8px;height:62px;padding:0;background:none;font-weight:700;font-size:18px;text-align:left}
+.fig svg{width:62px;height:62px;flex:none;overflow:visible;transform-origin:50% 100%}
+.hit svg{animation:hop .22s ease-out}
+@keyframes hop{0%{transform:scale(1.18,.8)}50%{transform:translateY(-7px) scale(.95,1.1)}100%{transform:none}}
+.s{height:62px;padding:0;border-radius:12px;background:var(--pad)}
+.s.g{background:var(--pad2)}
+.s.on{background:var(--c);box-shadow:inset 0 -6px 0 rgb(0 0 0/.2)}
+.s.now{box-shadow:inset 0 0 0 4px var(--sun)}
+.s.on.now{filter:brightness(1.25)}
+@media(max-width:719px){
+  #parts{display:flex}
+  .row{grid-template-columns:52px repeat(8,minmax(0,1fr));gap:4px}
+  .fig{height:52px}.fig svg{width:50px;height:50px}.fig span{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .s{height:52px;border-radius:10px}
+  #box[data-part="0"] .h1,#box[data-part="1"] .h0{display:none}
+}
+</style>
+<section id="box" data-part="0" aria-label="Beat bauen">
+  <div id="parts"><button id="part0" type="button" aria-pressed="true">Teil 1</button><button id="part1" type="button" aria-pressed="false">Teil 2</button></div>
+  <div id="grid"></div>
+</section>
+
+<style>
+.tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:22px 36px;color:#fff;padding:28px 6px 8px}
+h2{margin:0 0 8px;font-size:21px;line-height:1.2;font-weight:700}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips button{min-height:46px;padding:2px 18px 0;border-radius:23px;background:var(--box);color:var(--ink);font-weight:700}
+.chips button:active{transform:translateY(2px)}
+.chips button:disabled{opacity:.5;cursor:default}
+.chips [aria-pressed=true]{background:var(--sun);color:var(--dark)}
+label{display:grid;grid-template-columns:92px 1fr 48px;align-items:center;gap:10px;min-height:44px;font-weight:700}
+output{text-align:right}
+input[type=range]{appearance:none;-webkit-appearance:none;width:100%;height:44px;margin:0;background:none;cursor:pointer}
+input::-webkit-slider-runnable-track{height:12px;border-radius:6px;background:rgb(58 15 34/.5)}
+input::-moz-range-track{height:12px;border-radius:6px;background:rgb(58 15 34/.5)}
+input::-webkit-slider-thumb{-webkit-appearance:none;width:34px;height:34px;margin-top:-11px;border-radius:50%;background:var(--sun);border:4px solid #fff}
+input::-moz-range-thumb{width:28px;height:28px;border-radius:50%;background:var(--sun);border:4px solid #fff}
+.hint{margin:14px 6px 0;color:#fff;max-width:64ch}
+</style>
+<div class="tools">
+  <section><h2>Fertige Beats</h2><div class="chips" id="presets"></div></section>
+  <section><h2>Dein Beat</h2><div class="chips"><button id="random" type="button">Überrasch mich</button><button id="undo" type="button" disabled>Rückgängig</button><button id="clear" type="button">Alles leeren</button></div></section>
+  <section><h2>Regler</h2>
+    <label for="bpm">Tempo<input id="bpm" type="range" min="60" max="180" value="104"><output id="bpmOut" for="bpm">104</output></label>
+    <label for="swing">Swing<input id="swing" type="range" min="0" max="60" value="0"><output id="swingOut" for="swing">0</output></label>
+    <label for="vol">Lautstärke<input id="vol" type="range" min="0" max="100" value="60"><output id="volOut" for="vol">60</output></label>
+  </section>
+</div>
+<p class="hint">Tippe eine Figur an, um sie zu hören. Tippe Felder an, dann spielt sie mit. Am Computer: Leertaste für Start, 1 bis 6 für die Figuren. Kein Ton am iPhone? Dann den Stummschalter prüfen.</p>
+</main>
+
+<script>
+{
+const $=id=>document.getElementById(id), N=16;
+const face=(x,y)=>`<g fill="#3a0f22"><circle cx="${x-10}" cy="${y}" r="5"/><circle cx="${x+10}" cy="${y}" r="5"/></g><g fill="#fff"><circle cx="${x-8.5}" cy="${y-1.5}" r="1.7"/><circle cx="${x+11.5}" cy="${y-1.5}" r="1.7"/></g><path d="M${x-8} ${y+9}q8 9 16 0" fill="none" stroke="#3a0f22" stroke-width="3.5" stroke-linecap="round"/>`;
+
+// Figuren: Name, Farbe, Zeichnung (100 x 100)
+const kit=[
+ {name:'Bumm',color:'#2f7df0',art:`<path d="M22 84l-10 13M78 84l10 13" stroke="#7c4a2a" stroke-width="7" stroke-linecap="round"/><circle cx="50" cy="51" r="44" fill="#2f7df0"/><path d="M50 95A44 44 0 0 0 81 20 44 44 0 0 1 50 95" fill="#1c55b5"/><circle cx="50" cy="51" r="33" fill="#fff"/><path d="M50 84A33 33 0 0 0 73 27 40 40 0 0 1 50 84" fill="#d8e6ff"/>${face(50,46)}`},
+ {name:'Tschak',color:'#f2542d',art:`<path d="M20 8l34 26M82 6L50 34" stroke="#b9773f" stroke-width="6" stroke-linecap="round"/><path d="M8 40v36c0 24 84 24 84 0V40z" fill="#f2542d"/><path d="M70 90c13-3 22-8 22-14V40H70z" fill="#c23a18"/><ellipse cx="50" cy="40" rx="42" ry="15" fill="#fff"/><path d="M8 40c0 20 84 20 84 0" fill="none" stroke="#ffd9cc" stroke-width="5"/>${face(50,66)}`},
+ {name:'Zisch',color:'#f0a800',art:`<path d="M50 14v82M50 82L28 97M50 82l22 15" stroke="#8d7f86" stroke-width="6" stroke-linecap="round"/><path d="M4 66q46 22 92 0-46-14-92 0" fill="#c98a00"/><path d="M4 46Q50-2 96 46 50 62 4 46" fill="#ffc62e"/><path d="M60 21q24 8 36 25-14 5-28 7z" fill="#e0a000"/>${face(48,37)}`},
+ {name:'Klatsch',color:'#e2489b',art:`<path d="M12 92C2 66 8 48 16 40l22-26c6-5 12 1 8 8L36 38 56 18c6-5 13 2 8 9L52 44" fill="#b92d78"/><path d="M34 94C14 78 20 56 34 48l30-28c7-5 13 3 8 9L62 42l16-10c8-4 13 5 6 10L74 52l8-3c8-2 11 7 4 11 0 20-20 42-52 34" fill="#ff8cc6"/>${face(52,66)}<path d="M84 14l7-9M92 25l7-3M74 10l1-8" stroke="#ffd02e" stroke-width="5" stroke-linecap="round"/>`},
+ {name:'Dong',color:'#7a4be0',art:`<path d="M20 78l-7 19M80 78l7 19M50 84v14" stroke="#8d7f86" stroke-width="6" stroke-linecap="round"/><path d="M14 26l6 52c3 12 57 12 60 0l6-52z" fill="#7a4be0"/><path d="M66 86c8-2 13-4 14-8l6-52H70z" fill="#5a2fb8"/><ellipse cx="50" cy="26" rx="36" ry="13" fill="#e9dfff"/>${face(50,56)}`},
+ {name:'Pling',color:'#0fa3a8',art:`<circle cx="50" cy="88" r="9" fill="#0a6f73"/><path d="M42 12a8 8 0 0 1 16 0" fill="none" stroke="#0a6f73" stroke-width="6"/><path d="M8 80c14-10 10-66 42-66s28 56 42 66c-10 8-74 8-84 0" fill="#14bcc2"/><path d="M58 15c24 6 21 56 34 65-5 4-18 5-28 6 6-20 4-52-6-71" fill="#0d9196"/>${face(47,50)}`}
+];
+
+// x = Schlag, . = Pause; Reihenfolge wie die Figuren
+const beats=[
+ {name:'Rock',bpm:104,swing:0,p:['x.....x.x.x.....','....x.......x...','x.x.x.x.x.x.x.x.','................','................','................']},
+ {name:'Disco',bpm:120,swing:0,p:['x...x...x...x...','....x.......x...','..x...x...x...x.','....x.......x..x','................','x.......x..x....']},
+ {name:'Hip-Hop',bpm:88,swing:34,p:['x..x......x.....','....x.......x...','x.x.x.xxx.x.x.x.','............x...','..............x.','................']},
+ {name:'Eisenbahn',bpm:132,swing:0,p:['x...x...x...x...','..xx..xx..xx..xx','x.x.x.x.x.x.x.x.','................','................','x.............x.']},
+ {name:'Dschungel',bpm:112,swing:18,p:['x.......x.......','................','..x...x...x...x.','......x.......x.','x..x..x...x.xx..','....x.......x...']}
+];
+const parse=p=>p.map(r=>[...r].map(c=>c==='x'));
+let grid=parse(beats[0].p), past=[], part=0, playing=false;
+
+// Klang
+let ctx,out,noise;
+function audio(){
+  if(!ctx){
+    ctx=new (window.AudioContext||window.webkitAudioContext)();
+    out=ctx.createGain(); out.gain.value=level();
+    const limit=ctx.createDynamicsCompressor(); limit.threshold.value=-10; limit.ratio.value=8;
+    out.connect(limit); limit.connect(ctx.destination);
+    noise=ctx.createBuffer(1,ctx.sampleRate/2,ctx.sampleRate);
+    const d=noise.getChannelData(0); for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  }
+  if(ctx.state!=='running')ctx.resume();
+}
+const level=()=>((+$('vol').value)/100)**2;
+function env(t,peak,len){const g=ctx.createGain();g.gain.setValueAtTime(peak,t);g.gain.exponentialRampToValueAtTime(.001,t+len);g.connect(out);return g}
+function tone(t,type,from,to,len,peak){const o=ctx.createOscillator();o.type=type;o.frequency.setValueAtTime(from,t);o.frequency.exponentialRampToValueAtTime(to,t+len*.6);o.connect(env(t,peak,len));o.start(t);o.stop(t+len)}
+function hiss(t,type,freq,len,peak){const s=ctx.createBufferSource(),f=ctx.createBiquadFilter();s.buffer=noise;f.type=type;f.frequency.value=freq;s.connect(f);f.connect(env(t,peak,len));s.start(t);s.stop(t+len)}
+const sound=[
+ t=>tone(t,'sine',150,45,.38,1),
+ t=>{hiss(t,'highpass',1500,.18,.55);tone(t,'triangle',220,150,.12,.5)},
+ t=>hiss(t,'highpass',8000,.07,.4),
+ t=>{for(const d of[0,.012,.026])hiss(t+d,'bandpass',1500,.03,1);hiss(t+.036,'bandpass',1500,.16,.9)},
+ t=>tone(t,'sine',230,105,.34,.8),
+ t=>{tone(t,'sine',1318,1318,.6,.3);tone(t,'sine',2637,2637,.35,.14)}
+];
+
+// Aufbau
+$('grid').innerHTML=kit.map((k,r)=>`<div class="row" role="group" aria-label="${k.name}" style="--c:${k.color}"><button class="fig" id="fig${r}" type="button" data-r="${r}" aria-label="${k.name} anhören"><svg viewBox="0 0 100 100" aria-hidden="true">${k.art}</svg><span>${k.name}</span></button>${Array.from({length:N},(_,i)=>`<button type="button" class="s h${i>>3}${(i>>2)%2?' g':''}" data-r="${r}" data-i="${i}" aria-label="${k.name}, Schritt ${i+1}"></button>`).join('')}</div>`).join('');
+$('presets').innerHTML=beats.map((b,i)=>`<button type="button" data-b="${i}">${b.name}</button>`).join('');
+const cells=[...document.querySelectorAll('.s')], cell=(r,i)=>cells[r*N+i], figs=kit.map((_,r)=>$('fig'+r));
+
+const state=()=>({v:1,grid:grid.map(r=>r.map(x=>x?'x':'.').join('')),bpm:+$('bpm').value,swing:+$('swing').value,vol:+$('vol').value,part});
+const KEY='trommelkiste';
+function save(){try{localStorage.setItem(KEY,JSON.stringify(state()))}catch{}}
+function draw(){
+  cells.forEach(c=>{const on=grid[c.dataset.r][c.dataset.i];c.classList.toggle('on',on);c.setAttribute('aria-pressed',on)});
+  const now=state();
+  [...$('presets').children].forEach((b,i)=>b.setAttribute('aria-pressed',beats[i].p.every((r,k)=>r===now.grid[k])));
+  $('undo').disabled=!past.length;
+  $('box').dataset.part=part;[0,1].forEach(p=>$('part'+p).setAttribute('aria-pressed',p===part));
+  for(const id of['bpm','swing','vol'])$(id+'Out').textContent=$(id).value;
+  if(out)out.gain.setTargetAtTime(level(),ctx.currentTime,.02);
+  save();
+}
+const remember=()=>{past.push(state());if(past.length>60)past.shift()};
+function load(s){
+  if(Array.isArray(s?.grid)&&s.grid.length===kit.length&&s.grid.every(r=>typeof r==='string'&&r.length===N))grid=parse(s.grid);
+  for(const id of['bpm','swing','vol'])if(Number.isFinite(s?.[id]))$(id).value=s[id];
+  if(s?.part===0||s?.part===1)part=s.part;
+}
+
+// Taktgeber: plant Töne kurz im Voraus, damit der Beat gleichmäßig bleibt
+let step=0,next=0,timer=0,queue=[],shown=-1;
+function hop(r){const f=figs[r];f.classList.remove('hit');void f.offsetWidth;f.classList.add('hit')}
+function plan(){
+  // Nach einer Pause im Hintergrund nicht alles nachholen
+  if(next<ctx.currentTime-.2)next=ctx.currentTime+.05;
+  while(next<ctx.currentTime+.15){
+    const len=60/$('bpm').value/4, late=step%2?len*$('swing').value/100:0, t=next+late;
+    kit.forEach((_,r)=>{if(grid[r][step])sound[r](t)});
+    queue.push({step,t}); next+=len; step=(step+1)%N;
+  }
+}
+function light(i){
+  if(shown>=0)kit.forEach((_,r)=>cell(r,shown).classList.remove('now'));
+  shown=i;
+  [0,1].forEach(p=>$('part'+p).classList.toggle('now',i>=0&&i>>3===p));
+  if(i>=0)kit.forEach((_,r)=>{cell(r,i).classList.add('now');if(grid[r][i])hop(r)});
+}
+function frame(){
+  if(!playing)return;
+  let i=-1; while(queue.length&&queue[0].t<=ctx.currentTime)i=queue.shift().step;
+  if(i>=0)light(i);
+  requestAnimationFrame(frame);
+}
+function toggle(){
+  audio(); playing=!playing;
+  if(playing){step=0;queue=[];next=ctx.currentTime+.06;plan();timer=setInterval(plan,30);requestAnimationFrame(frame)}
+  else{clearInterval(timer);queue=[];light(-1)}
+  $('play').setAttribute('aria-pressed',playing);
+  $('playText').textContent=playing?'Stopp':'Start';
+  $('icon').setAttribute('d',playing?'M4 4h16v16H4z':'M5 3l16 9-16 9z');
+}
+const hear=r=>{audio();sound[r](ctx.currentTime+.005);hop(r)};
+
+// Bedienung
+$('play').onclick=toggle;
+$('grid').onclick=e=>{
+  const b=e.target.closest('button'); if(!b)return;
+  const r=+b.dataset.r;
+  if(b.dataset.i===undefined)return hear(r);
+  remember(); const on=grid[r][b.dataset.i]=!grid[r][b.dataset.i];
+  if(on&&!playing)hear(r);
+  draw();
+};
+$('presets').onclick=e=>{const b=beats[e.target.dataset.b];if(!b)return;remember();grid=parse(b.p);$('bpm').value=b.bpm;$('swing').value=b.swing;draw();if(!playing)toggle()};
+$('random').onclick=()=>{
+  remember();
+  // Wahrscheinlichkeit je Figur auf Hauptschlag, Achtel, Sechzehntel
+  const odds=[[.75,.25,.08],[.3,.08,.08],[.85,.7,.15],[.2,.08,.05],[.12,.2,.15],[.2,.12,.06]];
+  grid=odds.map(o=>Array.from({length:N},(_,i)=>Math.random()<o[i%4===0?0:i%2===0?1:2]));
+  grid[0][0]=true; grid[1][4]=grid[1][12]=true; draw(); if(!playing)toggle();
+};
+$('undo').onclick=()=>{const s=past.pop();if(s){s.part=part;s.vol=+$('vol').value;load(s);draw()}};
+$('clear').onclick=()=>{remember();grid=grid.map(r=>r.map(()=>false));draw()};
+[0,1].forEach(p=>$('part'+p).onclick=()=>{part=p;draw()});
+for(const id of['bpm','swing','vol'])$(id).oninput=draw;
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey){if(e.key==='z'&&past.length){e.preventDefault();$('undo').click()}return}
+  if(e.altKey||e.repeat)return;
+  if(e.key===' '&&!e.target.closest('button')){e.preventDefault();toggle()}
+  if(e.key>='1'&&e.key<='6')hear(e.key-1);
+});
+
+function start(d){
+  let s=d; if(!s?.grid)try{s=JSON.parse(localStorage.getItem(KEY))}catch{}
+  load(s); draw();
+}
+const hot=window.claude?.hot;
+hot?.snapshot?.(state);
+hot?.ready?hot.ready(start):start(hot?.data);
+}
+</script>
+</body>
+</html>
